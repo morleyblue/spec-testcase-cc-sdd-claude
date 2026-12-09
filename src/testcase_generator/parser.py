@@ -1,4 +1,4 @@
-"""SpecParser: 仕様メモ本文を読み取り、ParsedSpec に振り分ける（1.1、1.3、1.4、6.1）。
+"""SpecParser: 仕様メモ本文を読み取り、ParsedSpec に振り分ける（1.1、1.3、1.4、2.1〜2.3、4.1〜4.3、6.1）。
 
 - ファイル入出力をしない。文字列を受け取り ParsedSpec を返す純粋関数。
 - 読み取りパターンはモジュール先頭の定数に集約する。
@@ -49,6 +49,16 @@ MAX_LENGTH_PATTERNS: tuple[re.Pattern[str], ...] = (
 # 制約単位の要確認事項の該当記述: 「項目名：制約の記述」
 PENDING_CONSTRAINT_TEXT = "{name}：{constraint}"
 
+# 処理ルール行: 「表示」を含めば表示ルール。そうでなく接続語を含めば条件と結果のルール。
+DISPLAY_KEYWORD = "表示"
+RULE_CONJUNCTIONS: tuple[str, ...] = ("たら", "れば", "場合は", "場合", "ときは", "とき")
+# 条件と結果のルールの結果の前に付く区切り（読点・空白）を除く。
+RULE_RESULT_LEADING_CHARS = "、,，。 \t\u3000"
+# 例外行: 最初の矢印（`→` または `->`）で条件とメッセージに分ける。
+ERROR_ARROW_PATTERN = re.compile(r"→|->")
+MESSAGE_OPEN_BRACKET = "「"
+MESSAGE_CLOSE_BRACKET = "」"
+
 
 @dataclass
 class _Accumulator:
@@ -67,10 +77,6 @@ class _Accumulator:
 # セクションの行ハンドラ: 箇条書き行の本文を受け取り、結果に振り分ける。
 # 未定マーカーを含む行は渡されない（_PER_PART_UNDECIDED_SECTIONS のセクションを除く。そこではハンドラが判定する）。
 SectionLineHandler = Callable[[str, _Accumulator], None]
-
-
-def _ignore_line(content: str, acc: _Accumulator) -> None:
-    """行の種類ごとの読み取りがまだないセクション用。ケースの元も要確認事項も作らない。"""
 
 
 def _parse_constraint(text: str) -> Constraint | None:
@@ -126,12 +132,64 @@ def _read_item_line(content: str, acc: _Accumulator) -> None:
     acc.items.append(InputItem(name=name, constraints=tuple(constraints), source_line=content))
 
 
-# 見出し名 → 行ハンドラ。処理ルール行・例外行（3.3）で差し替える。
+def _find_first_conjunction(content: str) -> tuple[int, str] | None:
+    """行内で最初に現れる接続語の位置と接続語。同じ位置なら長いもの（「場合は」＞「場合」）を選ぶ。"""
+    found = [(content.find(c), c) for c in RULE_CONJUNCTIONS if c in content]
+    if not found:
+        return None
+    return min(found, key=lambda pos_conj: (pos_conj[0], -len(pos_conj[1])))
+
+
+def _read_rule_line(content: str, acc: _Accumulator) -> None:
+    """処理ルール行を読み取る（4.1、4.2）。
+
+    - 「表示」を含む → DisplayRule（statement は行の本文そのまま）。接続語より優先する。
+    - 接続語を含む → ConditionRule。最初に現れた接続語より後ろ（先頭の読点・空白を除く）を result にする。
+    - どちらでもない、または条件（接続語より前）か結果が空 → UNRECOGNIZED_LINE。
+    """
+    if DISPLAY_KEYWORD in content:
+        acc.display_rules.append(DisplayRule(source_line=content, statement=content))
+        return
+    first = _find_first_conjunction(content)
+    if first is not None:
+        position, conjunction = first
+        condition = content[:position].strip()
+        result = content[position + len(conjunction) :].lstrip(RULE_RESULT_LEADING_CHARS).strip()
+        if condition and result:
+            acc.condition_rules.append(ConditionRule(source_line=content, result=result))
+            return
+    acc.add_pending(content, PendingReason.UNRECOGNIZED_LINE)
+
+
+def _strip_message_brackets(message: str) -> str:
+    """前後の鉤括弧の1組だけを除く。両側にそろっていなければそのまま返す（4.3: 一字一句そのまま）。"""
+    if len(message) >= 2 and message.startswith(MESSAGE_OPEN_BRACKET) and message.endswith(MESSAGE_CLOSE_BRACKET):
+        return message[len(MESSAGE_OPEN_BRACKET) : -len(MESSAGE_CLOSE_BRACKET)]
+    return message
+
+
+def _read_error_line(content: str, acc: _Accumulator) -> None:
+    """例外行「条件 → 「メッセージ」」を読み取る（4.3）。
+
+    - 最初の矢印で条件とメッセージに分け、それぞれ前後の空白を除く。メッセージは前後の「」の1組だけを除く。
+    - 矢印がない、または条件・メッセージが空 → UNRECOGNIZED_LINE。
+    """
+    match = ERROR_ARROW_PATTERN.search(content)
+    if match is not None:
+        condition = content[: match.start()].strip()
+        message = _strip_message_brackets(content[match.end() :].strip())
+        if condition and message:
+            acc.error_rules.append(ErrorRule(source_line=content, condition=condition, message=message))
+            return
+    acc.add_pending(content, PendingReason.UNRECOGNIZED_LINE)
+
+
+# 見出し名 → 行ハンドラ。
 _SECTION_HANDLERS: Mapping[str, SectionLineHandler] = MappingProxyType(
     {
         "入力項目と制約": _read_item_line,
-        "処理ルール": _ignore_line,
-        "例外・エラー": _ignore_line,
+        "処理ルール": _read_rule_line,
+        "例外・エラー": _read_error_line,
     }
 )
 

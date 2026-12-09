@@ -4,8 +4,17 @@ from pathlib import Path
 
 import pytest
 
-from testcase_generator.models import Constraint, ConstraintKind, InputItem, PendingItem, PendingReason
-from testcase_generator.parser import EXPECTED_HEADINGS, UNDECIDED_MARKERS, parse_spec
+from testcase_generator.models import (
+    ConditionRule,
+    Constraint,
+    ConstraintKind,
+    DisplayRule,
+    ErrorRule,
+    InputItem,
+    PendingItem,
+    PendingReason,
+)
+from testcase_generator.parser import EXPECTED_HEADINGS, RULE_CONJUNCTIONS, UNDECIDED_MARKERS, parse_spec
 
 SAMPLE = Path(__file__).resolve().parent.parent / "examples" / "spec_sample.md"
 LOCK_LINE = "※失敗が何回続いたらロックするかは未定（要確認にしたい例）"
@@ -314,3 +323,143 @@ def test_other_sections_keep_whole_line_undecided_check():
     spec = parse_spec("## 処理ルール\n- 氏名：必須、未定\n")
     assert spec.items == ()
     assert spec.pending == (PendingItem("氏名：必須、未定", PendingReason.MARKED_UNDECIDED),)
+
+
+# --- 処理ルール行・例外行（3.3、要件 4.1、4.2、4.3）---
+
+
+def _rules_section(*lines: str):
+    return parse_spec("## 処理ルール\n" + "\n".join(lines) + "\n")
+
+
+def _errors_section(*lines: str):
+    return parse_spec("## 例外・エラー\n" + "\n".join(lines) + "\n")
+
+
+def test_rule_conjunctions_follow_design():
+    assert RULE_CONJUNCTIONS == ("たら", "れば", "場合は", "場合", "ときは", "とき")
+
+
+def test_sample_spec_reads_rules_and_errors():
+    spec = parse_spec(SAMPLE.read_text(encoding="utf-8"))
+    assert spec.condition_rules == (
+        ConditionRule(source_line="登録済みのメールアドレスとパスワードが一致したらログイン成功", result="ログイン成功"),
+    )
+    assert spec.display_rules == (
+        DisplayRule(source_line="パスワードは画面に表示しない", statement="パスワードは画面に表示しない"),
+    )
+    assert spec.error_rules == (
+        ErrorRule("メールアドレス未入力 → 「メールアドレスを入力してください」", "メールアドレス未入力", "メールアドレスを入力してください"),
+        ErrorRule("パスワード未入力 → 「パスワードを入力してください」", "パスワード未入力", "パスワードを入力してください"),
+        ErrorRule(
+            "一致するユーザーがいない → 「メールアドレスまたはパスワードが正しくありません」",
+            "一致するユーザーがいない",
+            "メールアドレスまたはパスワードが正しくありません",
+        ),
+    )
+    # 矢印のないロック回数の行は「読み取れない行」ではなく「未定」になり、サンプルの要確認事項はその1件だけ
+    assert spec.pending == (PendingItem(LOCK_LINE, PendingReason.MARKED_UNDECIDED),)
+
+
+def test_display_rule_takes_priority_over_conjunction():
+    spec = _rules_section("- エラーの場合はメッセージを表示する")
+    assert spec.display_rules == (DisplayRule("エラーの場合はメッセージを表示する", "エラーの場合はメッセージを表示する"),)
+    assert spec.condition_rules == ()
+    assert spec.pending == ()
+
+
+@pytest.mark.parametrize(
+    ("line", "result"),
+    [
+        ("一致したらログイン成功", "ログイン成功"),
+        ("条件を満たせば通知する", None),  # 「れば」ではないので読み取れない（下で別に確認）
+        ("一致すればログイン成功", "ログイン成功"),
+        ("一致した場合はログイン成功", "ログイン成功"),
+        ("一致した場合、ログイン成功", "ログイン成功"),
+        ("一致したときはログイン成功", "ログイン成功"),
+        ("一致したとき ログイン成功", "ログイン成功"),
+    ],
+)
+def test_condition_rule_result_is_text_after_conjunction(line, result):
+    spec = _rules_section(f"- {line}")
+    if result is None:
+        assert spec.condition_rules == ()
+        assert spec.pending == (PendingItem(line, PendingReason.UNRECOGNIZED_LINE),)
+    else:
+        assert spec.condition_rules == (ConditionRule(source_line=line, result=result),)
+        assert spec.pending == ()
+
+
+def test_condition_rule_uses_earliest_conjunction_in_line():
+    # 「とき」より前に「たら」が現れる。設計の並び順ではなく行内の位置で決める
+    spec = _rules_section("- 失敗したらロックし、解除したときは通知する")
+    assert spec.condition_rules == (
+        ConditionRule("失敗したらロックし、解除したときは通知する", "ロックし、解除したときは通知する"),
+    )
+    spec = _rules_section("- 失敗したときにロックされていたら通知する")
+    assert spec.condition_rules[0].result == "にロックされていたら通知する"
+
+
+def test_rule_without_display_or_conjunction_is_unrecognized_line():
+    spec = _rules_section("- ログイン成功でホームへ遷移")
+    assert spec.condition_rules == ()
+    assert spec.display_rules == ()
+    assert spec.pending == (PendingItem("ログイン成功でホームへ遷移", PendingReason.UNRECOGNIZED_LINE),)
+
+
+@pytest.mark.parametrize("line", ["一致したら", "一致したら、", "場合はログイン成功"])
+def test_condition_rule_without_condition_or_result_is_unrecognized_line(line):
+    spec = _rules_section(f"- {line}")
+    assert spec.condition_rules == ()
+    assert spec.pending == (PendingItem(line, PendingReason.UNRECOGNIZED_LINE),)
+
+
+def test_rules_keep_source_order():
+    spec = _rules_section("- Aしたら成功1", "- 画面に表示する1", "- Bしたら成功2", "- 画面に表示する2")
+    assert [r.result for r in spec.condition_rules] == ["成功1", "成功2"]
+    assert [r.statement for r in spec.display_rules] == ["画面に表示する1", "画面に表示する2"]
+
+
+def test_undecided_rule_line_is_undecided_even_if_it_has_display():
+    spec = _rules_section("- 表示するかは未定")
+    assert spec.display_rules == ()
+    assert spec.pending == (PendingItem("表示するかは未定", PendingReason.MARKED_UNDECIDED),)
+
+
+def test_error_line_with_ascii_arrow():
+    spec = _errors_section("* 桁数超過->「桁数が多すぎます」")
+    assert spec.error_rules == (ErrorRule("桁数超過->「桁数が多すぎます」", "桁数超過", "桁数が多すぎます"),)
+
+
+def test_error_message_without_brackets_is_kept_verbatim():
+    spec = _errors_section("- 通信エラー → 時間をおいて再度お試しください。")
+    assert spec.error_rules == (
+        ErrorRule("通信エラー → 時間をおいて再度お試しください。", "通信エラー", "時間をおいて再度お試しください。"),
+    )
+
+
+def test_error_message_strips_only_outer_bracket_pair():
+    spec = _errors_section("- 期限切れ → 「「再ログイン」してください 」")
+    assert spec.error_rules[0].message == "「再ログイン」してください "
+    # 片側だけの鉤括弧は除かない
+    spec = _errors_section("- 期限切れ → 「再ログインしてください")
+    assert spec.error_rules[0].message == "「再ログインしてください"
+
+
+def test_error_line_splits_on_first_arrow_only():
+    spec = _errors_section("- A → 「B → C」")
+    assert spec.error_rules == (ErrorRule("A → 「B → C」", "A", "B → C"),)
+    spec = _errors_section("- A -> 「B → C」")
+    assert spec.error_rules == (ErrorRule("A -> 「B → C」", "A", "B → C"),)
+
+
+@pytest.mark.parametrize("line", ["メールアドレス未入力", "→ 「メッセージ」", "条件だけ → ", "条件 → 「」"])
+def test_error_line_without_arrow_or_parts_is_unrecognized_line(line):
+    spec = _errors_section(f"- {line}")
+    assert spec.error_rules == ()
+    assert spec.pending == (PendingItem(line.strip(), PendingReason.UNRECOGNIZED_LINE),)
+
+
+def test_errors_keep_source_order():
+    spec = _errors_section("- A → 「1」", "- B -> 「2」", "- C → 「3」")
+    assert [(e.condition, e.message) for e in spec.error_rules] == [("A", "1"), ("B", "2"), ("C", "3")]
