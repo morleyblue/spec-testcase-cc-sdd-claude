@@ -287,3 +287,15 @@ def test_output_hard_link_to_input_is_rejected_with_force(tmp_path: Path, capsys
     assert code == 1
     assert spec.read_bytes() == before
     assert capsys.readouterr().err == SAME_PATH_ERROR
+
+
+def test_conflicting_constraints_do_not_crash(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    spec = tmp_path / "memo.md"
+    spec.write_text("## 入力項目と制約\n- 備考：最大0文字\n- 名前：10文字以上、最大5文字\n", encoding="utf-8")
+
+    code = main([str(spec)])
+
+    assert code == 0
+    output = (tmp_path / "memo_testcases.md").read_text(encoding="utf-8")
+    assert output.count("制約どうしが矛盾している、または制約を満たす値を作れない") == 2
+    assert "Traceback" not in capsys.readouterr().err

@@ -137,6 +137,7 @@ def test_pending_reason_texts():
         "MARKED_UNDECIDED": "仕様メモに未定・要確認と書かれている",
         "UNRECOGNIZED_CONSTRAINT": "制約の書き方を識別できない",
         "UNRECOGNIZED_LINE": "行の書き方を読み取れない",
+        "CONFLICTING_CONSTRAINTS": "制約どうしが矛盾している、または制約を満たす値を作れない",
         "EXPECTED_UNKNOWN": "期待結果（メッセージや振る舞い）が仕様メモに書かれていない",
         "NO_HEADINGS": "想定した見出しが1つもないため、仕様メモ全体を読み取れない",
     }

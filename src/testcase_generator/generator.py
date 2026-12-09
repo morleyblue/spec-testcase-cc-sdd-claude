@@ -8,6 +8,7 @@
 観点・優先度は models の対応表で決まるため、ここでは CaseKind だけを指定する（5.5）。
 入力項目のケースの後に、処理ルール・例外のケースを仕様メモの記載順で並べる（4.1〜4.3）。
 必須未入力と同じ条件の例外は、単独のケースにせず必須未入力ケースの期待結果にまとめる（4.5）。
+制約が矛盾する入力項目は、形式・文字数のケースを作らず要確認事項に回す（2.4）。
 このモジュールは models と values だけに依存し、parser には依存しない。
 """
 
@@ -30,7 +31,7 @@ from testcase_generator.models import (
     PendingReason,
     Rule,
 )
-from testcase_generator.values import describe_value, representative_length
+from testcase_generator.values import KNOWN_FORMATS, describe_value, representative_length
 
 ACCEPTED: str = "エラーにならず、入力が受け付けられる"
 NEEDS_CONFIRMATION: str = "要確認"
@@ -78,9 +79,16 @@ def generate(spec: ParsedSpec, source_name: str) -> GenerationResult:
     merged = _merge_missing_errors(spec.items, rules)
 
     drafts: list[_CaseDraft] = []
+    conflicts: list[PendingItem] = []
     for item in spec.items:
         match = merged.get(item.name)
-        drafts.extend(_item_drafts(item, precondition, match[1] if match is not None else None))
+        missing_message = match[1] if match is not None else None
+        if _has_conflicting_constraints(item):
+            # 制約が矛盾する項目は、形式・文字数のケースを作らず要確認事項に回す（2.4）。
+            conflicts.append(PendingItem(source_text=item.source_line, reason=PendingReason.CONFLICTING_CONSTRAINTS))
+            drafts.extend(_required_missing_drafts(item, precondition, missing_message))
+        else:
+            drafts.extend(_item_drafts(item, precondition, missing_message))
     # 処理ルールと例外のケースは入力項目のケースの後に、仕様メモの記載順で作る（4.1〜4.3）。
     merged_indices = {index for index, _ in merged.values()}
     for index, rule in enumerate(rules):
@@ -88,11 +96,11 @@ def generate(spec: ParsedSpec, source_name: str) -> GenerationResult:
             drafts.extend(_rule_drafts(rule))
 
     cases = _assign_ids(drafts)
-    # 要確認事項は、読み取り段階のもの（出現順）→ 生成段階のもの（ID 順）の順に並べる。
+    # 要確認事項は、読み取り段階のもの（出現順）→ 制約の矛盾（項目順）→ 期待結果が不明なもの（ID 順）の順に並べる。
     return GenerationResult(
         source_name=source_name,
         cases=cases,
-        pending=spec.pending + _expected_unknown_pending(drafts, cases),
+        pending=spec.pending + tuple(conflicts) + _expected_unknown_pending(drafts, cases),
         table_available=True,
     )
 
@@ -106,6 +114,48 @@ def _constraint_length(item: InputItem, kind: ConstraintKind) -> int | None:
 
 def _has(item: InputItem, kind: ConstraintKind) -> bool:
     return any(constraint.kind is kind for constraint in item.constraints)
+
+
+# 1つの項目に2つ以上あると矛盾とみなす制約の種類（2.4）。
+_SINGLE_CONSTRAINT_KINDS: tuple[ConstraintKind, ...] = (
+    ConstraintKind.FORMAT,
+    ConstraintKind.MIN_LENGTH,
+    ConstraintKind.MAX_LENGTH,
+)
+
+
+def _has_conflicting_constraints(item: InputItem) -> bool:
+    """制約が互いに矛盾する、または制約を満たす値を作れない項目かを判定する（2.4）。
+
+    文字数 0 の制約、形式・最小・最大のいずれかの重複、最小 > 最大、既知形式の最短長 > 最大 のいずれか。
+    """
+    if any(sum(c.kind is kind for c in item.constraints) >= 2 for kind in _SINGLE_CONSTRAINT_KINDS):
+        return True
+    min_length = _constraint_length(item, ConstraintKind.MIN_LENGTH)
+    max_length = _constraint_length(item, ConstraintKind.MAX_LENGTH)
+    if min_length == 0 or max_length == 0:
+        return True
+    if max_length is None:
+        return False
+    if min_length is not None and min_length > max_length:
+        return True
+    format_spec = KNOWN_FORMATS.get(_format_name(item) or "")
+    return format_spec is not None and format_spec.min_valid_length > max_length
+
+
+def _format_name(item: InputItem) -> str | None:
+    for constraint in item.constraints:
+        if constraint.kind is ConstraintKind.FORMAT:
+            return constraint.format_name
+    return None
+
+
+def _required_missing_drafts(item: InputItem, precondition: str, missing_message: str | None) -> list[_CaseDraft]:
+    """必須未入力のケース（REQUIRED があるときだけ）。統合する例外がなければ期待結果は「要確認」（4.4、4.5）。"""
+    if not _has(item, ConstraintKind.REQUIRED):
+        return []
+    expected = missing_message if missing_message is not None else NEEDS_CONFIRMATION
+    return [_CaseDraft(CaseKind.REQUIRED_MISSING, precondition, f"{item.name} = {EMPTY_VALUE}", expected, item.source_line)]
 
 
 def _merge_missing_errors(items: tuple[InputItem, ...], rules: tuple[Rule, ...]) -> Mapping[str, tuple[int, str]]:
@@ -178,10 +228,8 @@ def _item_drafts(item: InputItem, precondition: str, missing_message: str | None
     rep = representative_length(item)
     drafts = [draft(CaseKind.NORMAL, describe_value(item, rep), ACCEPTED)]
 
-    if _has(item, ConstraintKind.REQUIRED):
-        # 統合する例外があればそのメッセージを、なければ「要確認」を期待結果にする（4.4、4.5）。
-        expected = missing_message if missing_message is not None else NEEDS_CONFIRMATION
-        drafts.append(draft(CaseKind.REQUIRED_MISSING, EMPTY_VALUE, expected))
+    # 統合する例外があればそのメッセージを、なければ「要確認」を期待結果にする（4.4、4.5）。
+    drafts.extend(_required_missing_drafts(item, precondition, missing_message))
 
     if _has(item, ConstraintKind.FORMAT):
         invalid = describe_value(item, rep, valid_format=False)

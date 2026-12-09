@@ -7,6 +7,8 @@ ID の付与・要確認事項の組み立て・見出しなしの扱い（1.4�
 
 from dataclasses import replace
 
+import pytest
+
 from testcase_generator.generator import (
     ACCEPTED,
     NEEDS_CONFIRMATION,
@@ -528,3 +530,107 @@ def test_generation_with_pending_is_deterministic():
     spec = _sample_spec_with_pending()
 
     assert generate(spec, "spec_sample.md") == generate(spec, "spec_sample.md")
+
+
+# --- 制約の矛盾（2.4） ---
+
+
+def _item(name: str, *constraints: Constraint) -> InputItem:
+    return InputItem(name=name, constraints=constraints, source_line=f"{name}：（元の行）")
+
+
+REQUIRED = Constraint(ConstraintKind.REQUIRED)
+EMAIL_FORMAT = Constraint(ConstraintKind.FORMAT, format_name="メール")
+
+
+def _min(length: int) -> Constraint:
+    return Constraint(ConstraintKind.MIN_LENGTH, length=length)
+
+
+def _max(length: int) -> Constraint:
+    return Constraint(ConstraintKind.MAX_LENGTH, length=length)
+
+
+CONFLICTING_CASES = {
+    "最大0文字": (_max(0),),
+    "0文字以上": (_min(0),),
+    "最小が最大を超える": (_min(10), _max(5)),
+    "最大文字数の重複": (_max(10), _max(5)),
+    "最小文字数の重複": (_min(3), _min(3)),
+    "形式の重複": (EMAIL_FORMAT, Constraint(ConstraintKind.FORMAT, format_name="電話番号")),
+    "メール形式の最短長が最大を超える": (EMAIL_FORMAT, _max(5)),
+}
+
+
+@pytest.mark.parametrize("constraints", CONFLICTING_CASES.values(), ids=CONFLICTING_CASES.keys())
+def test_conflicting_item_gets_only_required_missing_and_a_pending_item(constraints):
+    item = _item("項目", REQUIRED, *constraints)
+
+    result = generate(_spec(item), "x.md")
+
+    assert [c.kind for c in result.cases] == [CaseKind.REQUIRED_MISSING]
+    assert PendingItem(item.source_line, PendingReason.CONFLICTING_CONSTRAINTS) in result.pending
+
+
+@pytest.mark.parametrize("constraints", CONFLICTING_CASES.values(), ids=CONFLICTING_CASES.keys())
+def test_conflicting_item_without_required_gets_no_cases(constraints):
+    item = _item("項目", *constraints)
+
+    result = generate(_spec(item), "x.md")
+
+    assert result.cases == ()
+    assert result.pending == (PendingItem(item.source_line, PendingReason.CONFLICTING_CONSTRAINTS),)
+
+
+@pytest.mark.parametrize(
+    "constraints",
+    [
+        (_min(5), _max(5)),
+        (EMAIL_FORMAT, _max(13)),
+        (_min(1),),
+        (REQUIRED, REQUIRED),
+    ],
+    ids=["最小と最大が同じ", "メール形式の最短長ちょうど", "最小1文字", "必須の重複"],
+)
+def test_non_conflicting_items_are_not_flagged(constraints):
+    item = _item("項目", *constraints)
+
+    result = generate(_spec(item), "x.md")
+
+    assert result.cases[0].kind is CaseKind.NORMAL
+    assert all(p.reason is not PendingReason.CONFLICTING_CONSTRAINTS for p in result.pending)
+
+
+def test_conflicting_item_still_merges_missing_error_message():
+    item = _item("ニックネーム", REQUIRED, _max(0))
+    rule = ErrorRule("ニックネーム未入力 → 「入力してください」", "ニックネーム未入力", "入力してください")
+
+    result = generate(_full_spec((item,), (rule,)), "x.md")
+
+    assert [(c.kind, c.expected) for c in result.cases] == [(CaseKind.REQUIRED_MISSING, "入力してください")]
+
+
+def test_conflicting_item_does_not_affect_other_items():
+    conflicting = _item("備考", _min(10), _max(5))
+
+    result = generate(_spec(PASSWORD, conflicting), "x.md")
+
+    assert [c.input.split(" = ")[0] for c in result.cases] == ["パスワード"] * 6
+    # 他の項目があるので、事前条件は変わらない（3.8）
+    assert {c.precondition for c in result.cases} == {OTHER_ITEMS_VALID}
+
+
+def test_pending_order_is_reading_then_conflicts_in_item_order_then_expected_unknown():
+    first = _item("A", _max(0))
+    second = _item("B", _min(10), _max(5))
+
+    result = generate(_spec(first, PASSWORD, second, pending=(LOCK_PENDING,)), "x.md")
+
+    reasons = [p.reason for p in result.pending]
+    assert result.pending[0] == LOCK_PENDING
+    assert result.pending[1:3] == (
+        PendingItem(first.source_line, PendingReason.CONFLICTING_CONSTRAINTS),
+        PendingItem(second.source_line, PendingReason.CONFLICTING_CONSTRAINTS),
+    )
+    assert set(reasons[3:]) == {PendingReason.EXPECTED_UNKNOWN}
+    assert len(reasons[3:]) == 3  # パスワードの必須未入力・最小−1・最大＋1
