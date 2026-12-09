@@ -174,9 +174,7 @@ def _all_instances():
     pending = PendingItem(source_text="TBD", reason=PendingReason.MARKED_UNDECIDED)
     spec = ParsedSpec(
         items=(item,),
-        condition_rules=(cond,),
-        display_rules=(disp,),
-        error_rules=(err,),
+        rules=(err, cond, disp),
         pending=(pending,),
         missing_headings=(),
         found_any_heading=True,
@@ -200,3 +198,25 @@ def test_dataclasses_are_frozen(obj):
 def test_dataclasses_are_hashable(obj):
     # コレクションが tuple なので、frozen dataclass はハッシュ可能になる
     hash(obj)
+
+
+# --- 記載順のルール一覧 ---
+
+
+def test_parsed_spec_kind_views_are_derived_from_rules_in_memo_order():
+    cond1 = ConditionRule(source_line="Aたら1", result="1")
+    cond2 = ConditionRule(source_line="Bたら2", result="2")
+    disp = DisplayRule(source_line="表示しない", statement="表示しない")
+    err = ErrorRule(source_line="C → 「3」", condition="C", message="3")
+    spec = ParsedSpec(
+        items=(),
+        rules=(err, cond1, disp, cond2),
+        pending=(),
+        missing_headings=(),
+        found_any_heading=True,
+        full_text="",
+    )
+
+    assert spec.condition_rules == (cond1, cond2)
+    assert spec.display_rules == (disp,)
+    assert spec.error_rules == (err,)

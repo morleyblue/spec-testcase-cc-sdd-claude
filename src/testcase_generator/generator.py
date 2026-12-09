@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -29,6 +28,7 @@ from testcase_generator.models import (
     ParsedSpec,
     PendingItem,
     PendingReason,
+    Rule,
 )
 from testcase_generator.values import describe_value, representative_length
 
@@ -49,11 +49,6 @@ MISSING_KEYWORD = "未入力"
 # ID の書式。1000件以上のときは全件の桁数を件数の桁数まで揃えて広げる（5.2）。
 CASE_ID_PREFIX = "TC-"
 MIN_ID_DIGITS = 3
-
-# 記載順を full_text から復元するときの行の正規化（読み取り段階の source_line と同じ形に揃える）。
-_BULLET_PATTERN = re.compile(r"^[-*][ \t]+(.*?)[ \t]*$")
-
-Rule = ConditionRule | DisplayRule | ErrorRule
 
 
 @dataclass(frozen=True)
@@ -79,7 +74,7 @@ def generate(spec: ParsedSpec, source_name: str) -> GenerationResult:
         )
     # 1ケースで無効にする項目は1つだけ。他の項目がある場合は事前条件で有効値を入れる（3.8）。
     precondition = OTHER_ITEMS_VALID if len(spec.items) >= 2 else NO_PRECONDITION
-    rules = _rules_in_memo_order(spec)
+    rules = spec.rules  # 仕様メモの記載順（4.1〜4.3）
     merged = _merge_missing_errors(spec.items, rules)
 
     drafts: list[_CaseDraft] = []
@@ -113,44 +108,7 @@ def _has(item: InputItem, kind: ConstraintKind) -> bool:
     return any(constraint.kind is kind for constraint in item.constraints)
 
 
-def _normalized_lines(full_text: str) -> list[str]:
-    """各行を、箇条書き記号を除き前後の空白を削った本文にする（source_line と比較するため）。"""
-    lines = []
-    for raw in full_text.splitlines():
-        line = raw.strip()
-        match = _BULLET_PATTERN.match(line)
-        lines.append(match.group(1) if match else line)
-    return lines
-
-
-def _rules_in_memo_order(spec: ParsedSpec) -> list[Rule]:
-    """条件ルール・表示ルール・例外を、仕様メモの記載順に並べる。
-
-    ParsedSpec は種類ごとに分けて保持するため、各ルールの source_line が full_text の何行目にあるかで
-    記載順を復元する。同じ本文の行が複数あれば、同じ種類の中で先のルールに先の行を対応させる。
-    1つでも行を特定できない場合は、条件ルール → 表示ルール → 例外の順（各種類の中は保持順）にする。
-    """
-    groups: tuple[tuple[Rule, ...], ...] = (spec.condition_rules, spec.display_rules, spec.error_rules)
-    in_kind_order: list[Rule] = [rule for group in groups for rule in group]
-    lines = _normalized_lines(spec.full_text)
-
-    keyed: list[tuple[int, int, Rule]] = []
-    for rank, group in enumerate(groups):
-        next_start: dict[str, int] = {}
-        for rule in group:
-            start = next_start.get(rule.source_line, 0)
-            try:
-                position = lines.index(rule.source_line, start)
-            except ValueError:
-                return in_kind_order
-            next_start[rule.source_line] = position + 1
-            keyed.append((position, rank, rule))
-    # 位置が同じになるのは別の種類が同じ行を指すときだけ。種類の順で決定的に並べる（sort は安定）。
-    keyed.sort(key=lambda entry: (entry[0], entry[1]))
-    return [rule for _, _, rule in keyed]
-
-
-def _merge_missing_errors(items: tuple[InputItem, ...], rules: list[Rule]) -> Mapping[str, tuple[int, str]]:
+def _merge_missing_errors(items: tuple[InputItem, ...], rules: tuple[Rule, ...]) -> Mapping[str, tuple[int, str]]:
     """統合規則（4.5）: 必須未入力ケースに統合する例外を、項目名ごとに決める（値は rules 内の位置とメッセージ）。
 
     - 条件が「未入力」を含む例外について、条件に含まれる項目名のうち最も長いものの項目を対象にする

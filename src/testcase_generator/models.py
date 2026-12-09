@@ -67,16 +67,30 @@ class PendingItem:
     related_case_ids: tuple[str, ...] = ()
 
 
+Rule = ConditionRule | DisplayRule | ErrorRule
+
+
 @dataclass(frozen=True)
 class ParsedSpec:
     items: tuple[InputItem, ...]
-    condition_rules: tuple[ConditionRule, ...]
-    display_rules: tuple[DisplayRule, ...]
-    error_rules: tuple[ErrorRule, ...]
+    rules: tuple[Rule, ...]  # 処理ルール・表示ルール・例外を仕様メモの記載順で保持する
     pending: tuple[PendingItem, ...]  # 読み取り段階で見つかった要確認事項
     missing_headings: tuple[str, ...]  # 見つからなかった見出し名（仕様メモ上の順）
     found_any_heading: bool
     full_text: str
+
+    # 種類ごとの一覧は rules から導く（記載順を失わず、二重に持たないため）。
+    @property
+    def condition_rules(self) -> tuple[ConditionRule, ...]:
+        return tuple(rule for rule in self.rules if isinstance(rule, ConditionRule))
+
+    @property
+    def display_rules(self) -> tuple[DisplayRule, ...]:
+        return tuple(rule for rule in self.rules if isinstance(rule, DisplayRule))
+
+    @property
+    def error_rules(self) -> tuple[ErrorRule, ...]:
+        return tuple(rule for rule in self.rules if isinstance(rule, ErrorRule))
 
 
 class CaseKind(Enum):

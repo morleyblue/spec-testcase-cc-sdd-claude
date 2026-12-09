@@ -55,9 +55,7 @@ LOCK_PENDING = PendingItem(
 def _spec(*items: InputItem, pending: tuple[PendingItem, ...] = ()) -> ParsedSpec:
     return ParsedSpec(
         items=items,
-        condition_rules=(),
-        display_rules=(),
-        error_rules=(),
+        rules=(),
         pending=pending,
         missing_headings=(),
         found_any_heading=True,
@@ -221,16 +219,12 @@ NO_USER = ErrorRule(
 
 def _full_spec(
     items: tuple[InputItem, ...],
-    condition_rules: tuple[ConditionRule, ...] = (),
-    display_rules: tuple[DisplayRule, ...] = (),
-    error_rules: tuple[ErrorRule, ...] = (),
+    rules: tuple[ConditionRule | DisplayRule | ErrorRule, ...] = (),
     full_text: str = "",
 ) -> ParsedSpec:
     return ParsedSpec(
         items=items,
-        condition_rules=condition_rules,
-        display_rules=display_rules,
-        error_rules=error_rules,
+        rules=rules,
         pending=(),
         missing_headings=(),
         found_any_heading=True,
@@ -241,9 +235,7 @@ def _full_spec(
 def _sample_spec() -> ParsedSpec:
     return _full_spec(
         (EMAIL, PASSWORD),
-        (LOGIN_RULE,),
-        (HIDE_PASSWORD,),
-        (EMAIL_MISSING, PASSWORD_MISSING, NO_USER),
+        (LOGIN_RULE, HIDE_PASSWORD, EMAIL_MISSING, PASSWORD_MISSING, NO_USER),
         full_text=SAMPLE_TEXT,
     )
 
@@ -317,7 +309,7 @@ def test_error_message_is_used_verbatim():
         condition="サーバーが応答しない",
         message="  時間をおいて、再度お試しください｜(E-500)  ",
     )
-    result = generate(_full_spec((), error_rules=(rule,)), "x.md")
+    result = generate(_full_spec((), rules=(rule,)), "x.md")
 
     assert [(c.kind, c.input, c.expected) for c in result.cases] == [
         (CaseKind.ERROR_RULE, "サーバーが応答しない", "  時間をおいて、再度お試しください｜(E-500)  "),
@@ -327,7 +319,7 @@ def test_error_message_is_used_verbatim():
 def test_only_first_matching_error_rule_is_merged():
     first = ErrorRule("パスワード未入力 → 「A」", "パスワード未入力", "A")
     second = ErrorRule("パスワードが未入力のとき → 「B」", "パスワードが未入力のとき", "B")
-    result = generate(_full_spec((PASSWORD,), error_rules=(first, second)), "x.md")
+    result = generate(_full_spec((PASSWORD,), rules=(first, second)), "x.md")
 
     missing = [c for c in result.cases if c.kind is CaseKind.REQUIRED_MISSING]
     assert [c.expected for c in missing] == ["A"]
@@ -342,7 +334,7 @@ def test_error_for_non_required_item_is_not_merged():
         source_line="備考：最大10文字",
     )
     rule = ErrorRule("備考未入力 → 「備考を入力してください」", "備考未入力", "備考を入力してください")
-    result = generate(_full_spec((memo,), error_rules=(rule,)), "x.md")
+    result = generate(_full_spec((memo,), rules=(rule,)), "x.md")
 
     assert CaseKind.REQUIRED_MISSING not in [c.kind for c in result.cases]
     assert [(c.kind, c.input, c.expected) for c in result.cases][-1] == (
@@ -354,7 +346,7 @@ def test_error_for_non_required_item_is_not_merged():
 
 def test_error_without_mitounyuu_is_not_merged():
     rule = ErrorRule("パスワード誤り → 「違います」", "パスワード誤り", "違います")
-    result = generate(_full_spec((PASSWORD,), error_rules=(rule,)), "x.md")
+    result = generate(_full_spec((PASSWORD,), rules=(rule,)), "x.md")
 
     missing = [c for c in result.cases if c.kind is CaseKind.REQUIRED_MISSING]
     assert [c.expected for c in missing] == [NEEDS_CONFIRMATION]
@@ -369,7 +361,7 @@ def test_merge_prefers_longest_matching_item_name():
     )
     confirm_missing = ErrorRule("確認用パスワード未入力 → 「C」", "確認用パスワード未入力", "C")
     password_missing = ErrorRule("パスワード未入力 → 「P」", "パスワード未入力", "P")
-    spec = _full_spec((PASSWORD, confirm), error_rules=(confirm_missing, password_missing))
+    spec = _full_spec((PASSWORD, confirm), rules=(confirm_missing, password_missing))
     result = generate(spec, "x.md")
 
     missing = {c.input: c.expected for c in result.cases if c.kind is CaseKind.REQUIRED_MISSING}
@@ -380,7 +372,7 @@ def test_merge_prefers_longest_matching_item_name():
 def test_longest_match_on_non_required_item_is_not_merged_into_shorter_name():
     confirm = InputItem(name="確認用パスワード", constraints=(), source_line="確認用パスワード：")
     rule = ErrorRule("確認用パスワード未入力 → 「C」", "確認用パスワード未入力", "C")
-    result = generate(_full_spec((PASSWORD, confirm), error_rules=(rule,)), "x.md")
+    result = generate(_full_spec((PASSWORD, confirm), rules=(rule,)), "x.md")
 
     missing = [c.expected for c in result.cases if c.kind is CaseKind.REQUIRED_MISSING]
     assert missing == [NEEDS_CONFIRMATION]
@@ -388,14 +380,7 @@ def test_longest_match_on_non_required_item_is_not_merged_into_shorter_name():
 
 
 def test_rules_follow_memo_order_when_display_rule_comes_first():
-    text = (
-        "## 処理ルール\n"
-        "- パスワードは画面に表示しない\n"
-        "* 登録済みのメールアドレスとパスワードが一致したらログイン成功\n"
-        "## 例外・エラー\n"
-        "- 一致するユーザーがいない → 「メールアドレスまたはパスワードが正しくありません」\n"
-    )
-    spec = _full_spec((), (LOGIN_RULE,), (HIDE_PASSWORD,), (NO_USER,), full_text=text)
+    spec = _full_spec((), (HIDE_PASSWORD, LOGIN_RULE, NO_USER))
     result = generate(spec, "x.md")
 
     assert [c.kind for c in result.cases] == [
@@ -406,31 +391,32 @@ def test_rules_follow_memo_order_when_display_rule_comes_first():
     ]
 
 
-def test_errors_section_before_rules_section_keeps_memo_order():
+def test_errors_before_rules_keep_memo_order():
+    spec = _full_spec((), (NO_USER, LOGIN_RULE))
+    result = generate(spec, "x.md")
+
+    assert [c.kind for c in result.cases] == [
+        CaseKind.ERROR_RULE,
+        CaseKind.RULE_SATISFIED,
+        CaseKind.RULE_UNSATISFIED,
+    ]
+
+
+def test_rule_order_comes_from_rules_not_from_full_text():
+    # 本文の見出しより前に、例外と同じ本文の行がある。順序は本文から探さず rules の並びで決まる。
     text = (
-        "## 例外・エラー\n"
         "- 一致するユーザーがいない → 「メールアドレスまたはパスワードが正しくありません」\n"
         "## 処理ルール\n"
         "- 登録済みのメールアドレスとパスワードが一致したらログイン成功\n"
+        "## 例外・エラー\n"
+        "- 一致するユーザーがいない → 「メールアドレスまたはパスワードが正しくありません」\n"
     )
-    spec = _full_spec((), (LOGIN_RULE,), (), (NO_USER,), full_text=text)
-    result = generate(spec, "x.md")
-
-    assert [c.kind for c in result.cases] == [
-        CaseKind.ERROR_RULE,
-        CaseKind.RULE_SATISFIED,
-        CaseKind.RULE_UNSATISFIED,
-    ]
-
-
-def test_rules_without_located_lines_use_condition_display_error_order():
-    spec = _full_spec((), (LOGIN_RULE,), (HIDE_PASSWORD,), (NO_USER,), full_text="")
+    spec = _full_spec((), (LOGIN_RULE, NO_USER), full_text=text)
     result = generate(spec, "x.md")
 
     assert [c.kind for c in result.cases] == [
         CaseKind.RULE_SATISFIED,
         CaseKind.RULE_UNSATISFIED,
-        CaseKind.DISPLAY_RULE,
         CaseKind.ERROR_RULE,
     ]
 
@@ -523,9 +509,7 @@ def test_no_headings_yields_no_table_and_single_pending_item():
     full_text = "ログイン画面のメモ\n- メールアドレス：必須\n"
     spec = ParsedSpec(
         items=(EMAIL,),
-        condition_rules=(),
-        display_rules=(),
-        error_rules=(),
+        rules=(),
         pending=(LOCK_PENDING,),
         missing_headings=("入力項目と制約", "処理ルール", "例外・エラー"),
         found_any_heading=False,

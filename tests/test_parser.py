@@ -463,3 +463,35 @@ def test_error_line_without_arrow_or_parts_is_unrecognized_line(line):
 def test_errors_keep_source_order():
     spec = _errors_section("- A → 「1」", "- B -> 「2」", "- C → 「3」")
     assert [(e.condition, e.message) for e in spec.error_rules] == [("A", "1"), ("B", "2"), ("C", "3")]
+
+
+def test_rules_and_errors_are_kept_in_memo_order_in_one_list():
+    text = (
+        "## 例外・エラー\n"
+        "- A → 「1」\n"
+        "## 処理ルール\n"
+        "- 画面に表示しない\n"
+        "- Bしたら成功\n"
+        "## 例外・エラー\n"
+        "- C → 「2」\n"
+    )
+    spec = parse_spec(text)
+
+    assert spec.rules == (
+        ErrorRule("A → 「1」", "A", "1"),
+        DisplayRule("画面に表示しない", "画面に表示しない"),
+        ConditionRule("Bしたら成功", "成功"),
+        ErrorRule("C → 「2」", "C", "2"),
+    )
+
+
+def test_sample_rules_are_in_memo_order():
+    spec = parse_spec(SAMPLE.read_text(encoding="utf-8"))
+
+    assert [type(rule).__name__ for rule in spec.rules] == [
+        "ConditionRule",
+        "DisplayRule",
+        "ErrorRule",
+        "ErrorRule",
+        "ErrorRule",
+    ]

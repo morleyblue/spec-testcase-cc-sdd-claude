@@ -25,6 +25,7 @@ from testcase_generator.models import (
     ParsedSpec,
     PendingItem,
     PendingReason,
+    Rule,
 )
 
 EXPECTED_HEADINGS: tuple[str, str, str] = ("入力項目と制約", "処理ルール", "例外・エラー")
@@ -65,9 +66,7 @@ class _Accumulator:
     """読み取り中の結果を出現順にためる。セクションの行ハンドラはここに追加する。"""
 
     items: list[InputItem] = field(default_factory=list)
-    condition_rules: list[ConditionRule] = field(default_factory=list)
-    display_rules: list[DisplayRule] = field(default_factory=list)
-    error_rules: list[ErrorRule] = field(default_factory=list)
+    rules: list[Rule] = field(default_factory=list)  # 処理ルール・表示ルール・例外（記載順）
     pending: list[PendingItem] = field(default_factory=list)
 
     def add_pending(self, source_text: str, reason: PendingReason) -> None:
@@ -148,7 +147,7 @@ def _read_rule_line(content: str, acc: _Accumulator) -> None:
     - どちらでもない、または条件（接続語より前）か結果が空 → UNRECOGNIZED_LINE。
     """
     if DISPLAY_KEYWORD in content:
-        acc.display_rules.append(DisplayRule(source_line=content, statement=content))
+        acc.rules.append(DisplayRule(source_line=content, statement=content))
         return
     first = _find_first_conjunction(content)
     if first is not None:
@@ -156,7 +155,7 @@ def _read_rule_line(content: str, acc: _Accumulator) -> None:
         condition = content[:position].strip()
         result = content[position + len(conjunction) :].lstrip(RULE_RESULT_LEADING_CHARS).strip()
         if condition and result:
-            acc.condition_rules.append(ConditionRule(source_line=content, result=result))
+            acc.rules.append(ConditionRule(source_line=content, result=result))
             return
     acc.add_pending(content, PendingReason.UNRECOGNIZED_LINE)
 
@@ -179,7 +178,7 @@ def _read_error_line(content: str, acc: _Accumulator) -> None:
         condition = content[: match.start()].strip()
         message = _strip_message_brackets(content[match.end() :].strip())
         if condition and message:
-            acc.error_rules.append(ErrorRule(source_line=content, condition=condition, message=message))
+            acc.rules.append(ErrorRule(source_line=content, condition=condition, message=message))
             return
     acc.add_pending(content, PendingReason.UNRECOGNIZED_LINE)
 
@@ -233,9 +232,7 @@ def parse_spec(text: str) -> ParsedSpec:
     found_any_heading = bool(found)
     return ParsedSpec(
         items=tuple(acc.items),
-        condition_rules=tuple(acc.condition_rules),
-        display_rules=tuple(acc.display_rules),
-        error_rules=tuple(acc.error_rules),
+        rules=tuple(acc.rules),
         pending=tuple(acc.pending),  # 見出しがなければセクション行がないため常に空
         missing_headings=tuple(h for h in EXPECTED_HEADINGS if h not in found),
         found_any_heading=found_any_heading,
