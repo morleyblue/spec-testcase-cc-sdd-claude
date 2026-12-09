@@ -2,7 +2,8 @@
 
 生成は2段階で行う。
 1. ID を持たないケースの下書き（_CaseDraft）を、決定的な順序で並べる。
-2. 下書きの並び順どおりに ID を一か所で付けて GeneratedCase にする。
+2. 下書きの並び順どおりに ID を一か所で付けて GeneratedCase にし、期待結果が「要確認」のケースごとに
+   要確認事項を作る（4.4、6.4）。
 
 観点・優先度は models の対応表で決まるため、ここでは CaseKind だけを指定する（5.5）。
 入力項目のケースの後に、処理ルール・例外のケースを仕様メモの記載順で並べる（4.1〜4.3）。
@@ -26,6 +27,8 @@ from testcase_generator.models import (
     GenerationResult,
     InputItem,
     ParsedSpec,
+    PendingItem,
+    PendingReason,
 )
 from testcase_generator.values import describe_value, representative_length
 
@@ -43,6 +46,10 @@ DISPLAY_RULE_INPUT = "ルールの対象となる操作を行う: {line}"
 # 統合規則（4.5）: 例外の条件にこの語と必須項目の名前があれば、必須未入力ケースに統合する。
 MISSING_KEYWORD = "未入力"
 
+# ID の書式。1000件以上のときは全件の桁数を件数の桁数まで揃えて広げる（5.2）。
+CASE_ID_PREFIX = "TC-"
+MIN_ID_DIGITS = 3
+
 # 記載順を full_text から復元するときの行の正規化（読み取り段階の source_line と同じ形に揃える）。
 _BULLET_PATTERN = re.compile(r"^[-*][ \t]+(.*?)[ \t]*$")
 
@@ -57,10 +64,19 @@ class _CaseDraft:
     precondition: str
     input: str
     expected: str
+    source: str  # ケースの元になった仕様メモの記述（要確認事項の該当記述に使う）
 
 
 def generate(spec: ParsedSpec, source_name: str) -> GenerationResult:
     """同じ spec と source_name に対して常に等しい GenerationResult を返す（5.7）。"""
+    if not spec.found_any_heading:
+        # 見出しが1つもない場合はケースを作らず、全文を1件の要確認事項にする（1.4）。
+        return GenerationResult(
+            source_name=source_name,
+            cases=(),
+            pending=(PendingItem(source_text=spec.full_text, reason=PendingReason.NO_HEADINGS),),
+            table_available=False,
+        )
     # 1ケースで無効にする項目は1つだけ。他の項目がある場合は事前条件で有効値を入れる（3.8）。
     precondition = OTHER_ITEMS_VALID if len(spec.items) >= 2 else NO_PRECONDITION
     rules = _rules_in_memo_order(spec)
@@ -77,10 +93,11 @@ def generate(spec: ParsedSpec, source_name: str) -> GenerationResult:
             drafts.extend(_rule_drafts(rule))
 
     cases = _assign_ids(drafts)
+    # 要確認事項は、読み取り段階のもの（出現順）→ 生成段階のもの（ID 順）の順に並べる。
     return GenerationResult(
         source_name=source_name,
         cases=cases,
-        pending=spec.pending,
+        pending=spec.pending + _expected_unknown_pending(drafts, cases),
         table_available=True,
     )
 
@@ -163,12 +180,14 @@ def _rule_drafts(rule: Rule) -> list[_CaseDraft]:
                 NO_PRECONDITION,
                 RULE_SATISFIED_INPUT.format(line=rule.source_line),
                 rule.result,
+                rule.source_line,
             ),
             _CaseDraft(
                 CaseKind.RULE_UNSATISFIED,
                 NO_PRECONDITION,
                 RULE_UNSATISFIED_INPUT.format(line=rule.source_line),
                 NEEDS_CONFIRMATION,
+                rule.source_line,
             ),
         ]
     if isinstance(rule, DisplayRule):
@@ -178,10 +197,11 @@ def _rule_drafts(rule: Rule) -> list[_CaseDraft]:
                 NO_PRECONDITION,
                 DISPLAY_RULE_INPUT.format(line=rule.source_line),
                 rule.statement,
+                rule.source_line,
             )
         ]
     # 期待結果は仕様メモのメッセージを一字一句そのまま使う（4.3）。
-    return [_CaseDraft(CaseKind.ERROR_RULE, NO_PRECONDITION, rule.condition, rule.message)]
+    return [_CaseDraft(CaseKind.ERROR_RULE, NO_PRECONDITION, rule.condition, rule.message, rule.source_line)]
 
 
 def _item_drafts(item: InputItem, precondition: str, missing_message: str | None = None) -> list[_CaseDraft]:
@@ -192,7 +212,7 @@ def _item_drafts(item: InputItem, precondition: str, missing_message: str | None
     """
 
     def draft(kind: CaseKind, value: str, expected: str) -> _CaseDraft:
-        return _CaseDraft(kind, precondition, f"{item.name} = {value}", expected)
+        return _CaseDraft(kind, precondition, f"{item.name} = {value}", expected, item.source_line)
 
     def boundary(length: int, expected: str) -> _CaseDraft:
         return draft(CaseKind.BOUNDARY, describe_value(item, length), expected)
@@ -224,15 +244,39 @@ def _item_drafts(item: InputItem, precondition: str, missing_message: str | None
     return drafts
 
 
+def _case_ids(count: int) -> tuple[str, ...]:
+    """TC-001 からの連番 ID を count 件作る。1000件以上なら全件を件数の桁数で揃える（5.2）。"""
+    digits = max(MIN_ID_DIGITS, len(str(count)))
+    return tuple(f"{CASE_ID_PREFIX}{number:0{digits}d}" for number in range(1, count + 1))
+
+
 def _assign_ids(drafts: list[_CaseDraft]) -> tuple[GeneratedCase, ...]:
-    """生成順に TC-001 からの連番 ID を付ける。"""
+    """下書きの並び順（生成順）どおりに ID を付ける。"""
     return tuple(
         GeneratedCase(
-            case_id=f"TC-{number:03d}",
+            case_id=case_id,
             kind=draft.kind,
             precondition=draft.precondition,
             input=draft.input,
             expected=draft.expected,
         )
-        for number, draft in enumerate(drafts, start=1)
+        for case_id, draft in zip(_case_ids(len(drafts)), drafts, strict=True)
+    )
+
+
+def _expected_unknown_pending(
+    drafts: list[_CaseDraft], cases: tuple[GeneratedCase, ...]
+) -> tuple[PendingItem, ...]:
+    """期待結果が「要確認」のケースごとに、そのケース ID を関係ケースとする要確認事項を ID 順に作る（4.4、6.4）。
+
+    該当記述は、ケースの元になった仕様メモの記述（入力項目やルールの行）にする。
+    """
+    return tuple(
+        PendingItem(
+            source_text=draft.source,
+            reason=PendingReason.EXPECTED_UNKNOWN,
+            related_case_ids=(case.case_id,),
+        )
+        for draft, case in zip(drafts, cases, strict=True)
+        if case.expected == NEEDS_CONFIRMATION
     )

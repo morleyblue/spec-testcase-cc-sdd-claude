@@ -1,8 +1,11 @@
 """CaseGenerator（generator.py）のテスト: 入力項目ごとのケース生成（3.1〜3.8、4.4）と、
-処理ルール・例外のケース生成・必須未入力との重複統合（4.1〜4.5）。
+処理ルール・例外のケース生成・必須未入力との重複統合（4.1〜4.5）、
+ID の付与・要確認事項の組み立て・見出しなしの扱い（1.4、4.4、5.2、5.7、6.4）。
 
 読み取り結果（ParsedSpec）は手で組み立てる（generator は parser に依存しない）。
 """
+
+from dataclasses import replace
 
 from testcase_generator.generator import (
     ACCEPTED,
@@ -94,7 +97,8 @@ def test_result_metadata_passes_through_reading_stage():
 
     assert result.source_name == "spec_sample.md"
     assert result.table_available is True
-    assert result.pending == (LOCK_PENDING,)
+    # 読み取り段階の要確認事項がそのまま先頭に来る（生成段階のものはその後ろ）。
+    assert result.pending[0] == LOCK_PENDING
 
 
 def test_boundary_inputs_state_the_length():
@@ -433,5 +437,110 @@ def test_rules_without_located_lines_use_condition_display_error_order():
 
 def test_full_generation_is_deterministic():
     spec = _sample_spec()
+
+    assert generate(spec, "spec_sample.md") == generate(spec, "spec_sample.md")
+
+
+# --- ID の付与、要確認事項の組み立て、見出しなしの扱い（1.4、4.4、5.2、5.7、6.4） ---
+
+
+def _sample_spec_with_pending() -> ParsedSpec:
+    return replace(_sample_spec(), pending=(LOCK_PENDING,))
+
+
+def test_sample_pending_lists_reading_stage_then_expected_unknown_in_id_order():
+    result = generate(_sample_spec_with_pending(), "spec_sample.md")
+
+    unknown = PendingReason.EXPECTED_UNKNOWN
+    assert result.pending == (
+        LOCK_PENDING,
+        PendingItem(EMAIL.source_line, unknown, ("TC-003",)),
+        PendingItem(EMAIL.source_line, unknown, ("TC-005",)),
+        PendingItem(PASSWORD.source_line, unknown, ("TC-008",)),
+        PendingItem(PASSWORD.source_line, unknown, ("TC-011",)),
+        PendingItem(LOGIN_RULE.source_line, unknown, ("TC-013",)),
+    )
+
+
+def test_every_needs_confirmation_case_has_exactly_one_pending_item():
+    result = generate(_sample_spec_with_pending(), "spec_sample.md")
+
+    unknown_ids = [c.case_id for c in result.cases if c.expected == NEEDS_CONFIRMATION]
+    related = [
+        case_id
+        for item in result.pending
+        if item.reason is PendingReason.EXPECTED_UNKNOWN
+        for case_id in item.related_case_ids
+    ]
+    assert related == unknown_ids
+    case_ids = {c.case_id for c in result.cases}
+    assert all(set(item.related_case_ids) <= case_ids for item in result.pending)
+
+
+def test_unmerged_required_missing_case_is_pending_with_item_line():
+    result = generate(_spec(PASSWORD), "x.md")
+
+    missing = [c for c in result.cases if c.kind is CaseKind.REQUIRED_MISSING]
+    assert missing[0].expected == NEEDS_CONFIRMATION
+    assert PendingItem(PASSWORD.source_line, PendingReason.EXPECTED_UNKNOWN, (missing[0].case_id,)) in result.pending
+
+
+def test_no_needs_confirmation_cases_keeps_reading_stage_pending_only():
+    plain = InputItem(name="氏名", constraints=(), source_line="氏名")
+
+    result = generate(_spec(plain, pending=(LOCK_PENDING,)), "x.md")
+
+    assert result.pending == (LOCK_PENDING,)
+
+
+def _many_cases_spec(count: int) -> ParsedSpec:
+    # 制約のない入力項目は正常系の1件だけになるため、項目数 = ケース数になる。
+    items = tuple(InputItem(name=f"項目{i}", constraints=(), source_line=f"項目{i}") for i in range(count))
+    return _spec(*items)
+
+
+def test_999_cases_use_three_digit_ids():
+    ids = [c.case_id for c in generate(_many_cases_spec(999), "x.md").cases]
+
+    assert len(ids) == 999
+    assert ids[0] == "TC-001"
+    assert ids[-1] == "TC-999"
+    assert all(len(case_id) == len("TC-001") for case_id in ids)
+
+
+def test_1000_cases_widen_all_ids_to_four_digits():
+    ids = [c.case_id for c in generate(_many_cases_spec(1000), "x.md").cases]
+
+    assert len(ids) == 1000
+    assert ids[0] == "TC-0001"
+    assert ids[998] == "TC-0999"
+    assert ids[-1] == "TC-1000"
+    assert all(len(case_id) == len("TC-0001") for case_id in ids)
+    assert len(set(ids)) == 1000
+
+
+def test_no_headings_yields_no_table_and_single_pending_item():
+    full_text = "ログイン画面のメモ\n- メールアドレス：必須\n"
+    spec = ParsedSpec(
+        items=(EMAIL,),
+        condition_rules=(),
+        display_rules=(),
+        error_rules=(),
+        pending=(LOCK_PENDING,),
+        missing_headings=("入力項目と制約", "処理ルール", "例外・エラー"),
+        found_any_heading=False,
+        full_text=full_text,
+    )
+
+    result = generate(spec, "memo.md")
+
+    assert result.source_name == "memo.md"
+    assert result.cases == ()
+    assert result.table_available is False
+    assert result.pending == (PendingItem(full_text, PendingReason.NO_HEADINGS),)
+
+
+def test_generation_with_pending_is_deterministic():
+    spec = _sample_spec_with_pending()
 
     assert generate(spec, "spec_sample.md") == generate(spec, "spec_sample.md")
