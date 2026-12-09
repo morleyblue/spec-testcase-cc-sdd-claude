@@ -1,4 +1,5 @@
-"""CaseGenerator（generator.py）のテスト: 入力項目ごとのケース生成（3.1〜3.8、4.4）。
+"""CaseGenerator（generator.py）のテスト: 入力項目ごとのケース生成（3.1〜3.8、4.4）と、
+処理ルール・例外のケース生成・必須未入力との重複統合（4.1〜4.5）。
 
 読み取り結果（ParsedSpec）は手で組み立てる（generator は parser に依存しない）。
 """
@@ -11,8 +12,11 @@ from testcase_generator.generator import (
 )
 from testcase_generator.models import (
     CaseKind,
+    ConditionRule,
     Constraint,
     ConstraintKind,
+    DisplayRule,
+    ErrorRule,
     InputItem,
     ParsedSpec,
     PendingItem,
@@ -163,5 +167,271 @@ def test_no_items_yields_no_cases():
 
 def test_generation_is_deterministic():
     spec = _spec(EMAIL, PASSWORD, pending=(LOCK_PENDING,))
+
+    assert generate(spec, "spec_sample.md") == generate(spec, "spec_sample.md")
+
+
+# --- 処理ルール・例外のケース生成と、必須未入力との重複統合（4.1〜4.5） ---
+
+SAMPLE_TEXT = """# 仕様メモ：ログイン機能
+
+## 入力項目と制約
+- メールアドレス：必須、メール形式、最大100文字
+- パスワード：必須、8文字以上、最大64文字
+
+## 処理ルール
+- 登録済みのメールアドレスとパスワードが一致したらログイン成功
+- パスワードは画面に表示しない
+
+## 例外・エラー
+- メールアドレス未入力 → 「メールアドレスを入力してください」
+- パスワード未入力 → 「パスワードを入力してください」
+- 一致するユーザーがいない → 「メールアドレスまたはパスワードが正しくありません」
+- ※失敗が何回続いたらロックするかは未定（要確認にしたい例）
+"""
+
+LOGIN_RULE = ConditionRule(
+    source_line="登録済みのメールアドレスとパスワードが一致したらログイン成功",
+    result="ログイン成功",
+)
+HIDE_PASSWORD = DisplayRule(
+    source_line="パスワードは画面に表示しない",
+    statement="パスワードは画面に表示しない",
+)
+EMAIL_MISSING = ErrorRule(
+    source_line="メールアドレス未入力 → 「メールアドレスを入力してください」",
+    condition="メールアドレス未入力",
+    message="メールアドレスを入力してください",
+)
+PASSWORD_MISSING = ErrorRule(
+    source_line="パスワード未入力 → 「パスワードを入力してください」",
+    condition="パスワード未入力",
+    message="パスワードを入力してください",
+)
+NO_USER = ErrorRule(
+    source_line="一致するユーザーがいない → 「メールアドレスまたはパスワードが正しくありません」",
+    condition="一致するユーザーがいない",
+    message="メールアドレスまたはパスワードが正しくありません",
+)
+
+
+def _full_spec(
+    items: tuple[InputItem, ...],
+    condition_rules: tuple[ConditionRule, ...] = (),
+    display_rules: tuple[DisplayRule, ...] = (),
+    error_rules: tuple[ErrorRule, ...] = (),
+    full_text: str = "",
+) -> ParsedSpec:
+    return ParsedSpec(
+        items=items,
+        condition_rules=condition_rules,
+        display_rules=display_rules,
+        error_rules=error_rules,
+        pending=(),
+        missing_headings=(),
+        found_any_heading=True,
+        full_text=full_text,
+    )
+
+
+def _sample_spec() -> ParsedSpec:
+    return _full_spec(
+        (EMAIL, PASSWORD),
+        (LOGIN_RULE,),
+        (HIDE_PASSWORD,),
+        (EMAIL_MISSING, PASSWORD_MISSING, NO_USER),
+        full_text=SAMPLE_TEXT,
+    )
+
+
+def test_sample_spec_produces_fifteen_cases_matching_skeleton():
+    result = generate(_sample_spec(), "spec_sample.md")
+
+    actual = [(c.case_id, c.kind, c.precondition, c.input, c.expected) for c in result.cases]
+    B = CaseKind.BOUNDARY
+    P = OTHER_ITEMS_VALID
+    assert actual == [
+        ("TC-001", CaseKind.NORMAL, P, "メールアドレス = a×44@example.com（56文字）", ACCEPTED),
+        ("TC-002", CaseKind.REQUIRED_MISSING, P, "メールアドレス = 未入力（空文字）", "メールアドレスを入力してください"),
+        ("TC-003", CaseKind.FORMAT_INVALID, P, "メールアドレス = a×45example.com（@なし、56文字）", NEEDS_CONFIRMATION),
+        ("TC-004", B, P, "メールアドレス = a×88@example.com（100文字）", ACCEPTED),
+        ("TC-005", B, P, "メールアドレス = a×89@example.com（101文字）", NEEDS_CONFIRMATION),
+        ("TC-006", CaseKind.NORMAL, P, "パスワード = a×36（36文字）", ACCEPTED),
+        ("TC-007", CaseKind.REQUIRED_MISSING, P, "パスワード = 未入力（空文字）", "パスワードを入力してください"),
+        ("TC-008", B, P, "パスワード = a×7（7文字）", NEEDS_CONFIRMATION),
+        ("TC-009", B, P, "パスワード = a×8（8文字）", ACCEPTED),
+        ("TC-010", B, P, "パスワード = a×64（64文字）", ACCEPTED),
+        ("TC-011", B, P, "パスワード = a×65（65文字）", NEEDS_CONFIRMATION),
+        (
+            "TC-012",
+            CaseKind.RULE_SATISFIED,
+            "-",
+            "条件を満たす: 登録済みのメールアドレスとパスワードが一致したらログイン成功",
+            "ログイン成功",
+        ),
+        (
+            "TC-013",
+            CaseKind.RULE_UNSATISFIED,
+            "-",
+            "条件を満たさない: 登録済みのメールアドレスとパスワードが一致したらログイン成功",
+            NEEDS_CONFIRMATION,
+        ),
+        (
+            "TC-014",
+            CaseKind.DISPLAY_RULE,
+            "-",
+            "ルールの対象となる操作を行う: パスワードは画面に表示しない",
+            "パスワードは画面に表示しない",
+        ),
+        (
+            "TC-015",
+            CaseKind.ERROR_RULE,
+            "-",
+            "一致するユーザーがいない",
+            "メールアドレスまたはパスワードが正しくありません",
+        ),
+    ]
+
+
+def test_sample_viewpoints_and_priorities_follow_mapping():
+    result = generate(_sample_spec(), "spec_sample.md")
+
+    rule_cases = result.cases[11:]
+    assert [(c.viewpoint.value, c.priority.value) for c in rule_cases] == [
+        ("正常系", "中"),
+        ("異常系", "中"),
+        ("正常系", "中"),
+        ("異常系", "中"),
+    ]
+    assert result.cases[1].priority.value == "高"
+    assert result.cases[6].priority.value == "高"
+
+
+def test_error_message_is_used_verbatim():
+    rule = ErrorRule(
+        source_line="x",
+        condition="サーバーが応答しない",
+        message="  時間をおいて、再度お試しください｜(E-500)  ",
+    )
+    result = generate(_full_spec((), error_rules=(rule,)), "x.md")
+
+    assert [(c.kind, c.input, c.expected) for c in result.cases] == [
+        (CaseKind.ERROR_RULE, "サーバーが応答しない", "  時間をおいて、再度お試しください｜(E-500)  "),
+    ]
+
+
+def test_only_first_matching_error_rule_is_merged():
+    first = ErrorRule("パスワード未入力 → 「A」", "パスワード未入力", "A")
+    second = ErrorRule("パスワードが未入力のとき → 「B」", "パスワードが未入力のとき", "B")
+    result = generate(_full_spec((PASSWORD,), error_rules=(first, second)), "x.md")
+
+    missing = [c for c in result.cases if c.kind is CaseKind.REQUIRED_MISSING]
+    assert [c.expected for c in missing] == ["A"]
+    errors = [(c.input, c.expected) for c in result.cases if c.kind is CaseKind.ERROR_RULE]
+    assert errors == [("パスワードが未入力のとき", "B")]
+
+
+def test_error_for_non_required_item_is_not_merged():
+    memo = InputItem(
+        name="備考",
+        constraints=(Constraint(ConstraintKind.MAX_LENGTH, length=10),),
+        source_line="備考：最大10文字",
+    )
+    rule = ErrorRule("備考未入力 → 「備考を入力してください」", "備考未入力", "備考を入力してください")
+    result = generate(_full_spec((memo,), error_rules=(rule,)), "x.md")
+
+    assert CaseKind.REQUIRED_MISSING not in [c.kind for c in result.cases]
+    assert [(c.kind, c.input, c.expected) for c in result.cases][-1] == (
+        CaseKind.ERROR_RULE,
+        "備考未入力",
+        "備考を入力してください",
+    )
+
+
+def test_error_without_mitounyuu_is_not_merged():
+    rule = ErrorRule("パスワード誤り → 「違います」", "パスワード誤り", "違います")
+    result = generate(_full_spec((PASSWORD,), error_rules=(rule,)), "x.md")
+
+    missing = [c for c in result.cases if c.kind is CaseKind.REQUIRED_MISSING]
+    assert [c.expected for c in missing] == [NEEDS_CONFIRMATION]
+    assert result.cases[-1].kind is CaseKind.ERROR_RULE
+
+
+def test_merge_prefers_longest_matching_item_name():
+    confirm = InputItem(
+        name="確認用パスワード",
+        constraints=(Constraint(ConstraintKind.REQUIRED),),
+        source_line="確認用パスワード：必須",
+    )
+    confirm_missing = ErrorRule("確認用パスワード未入力 → 「C」", "確認用パスワード未入力", "C")
+    password_missing = ErrorRule("パスワード未入力 → 「P」", "パスワード未入力", "P")
+    spec = _full_spec((PASSWORD, confirm), error_rules=(confirm_missing, password_missing))
+    result = generate(spec, "x.md")
+
+    missing = {c.input: c.expected for c in result.cases if c.kind is CaseKind.REQUIRED_MISSING}
+    assert missing == {"パスワード = 未入力（空文字）": "P", "確認用パスワード = 未入力（空文字）": "C"}
+    assert CaseKind.ERROR_RULE not in [c.kind for c in result.cases]
+
+
+def test_longest_match_on_non_required_item_is_not_merged_into_shorter_name():
+    confirm = InputItem(name="確認用パスワード", constraints=(), source_line="確認用パスワード：")
+    rule = ErrorRule("確認用パスワード未入力 → 「C」", "確認用パスワード未入力", "C")
+    result = generate(_full_spec((PASSWORD, confirm), error_rules=(rule,)), "x.md")
+
+    missing = [c.expected for c in result.cases if c.kind is CaseKind.REQUIRED_MISSING]
+    assert missing == [NEEDS_CONFIRMATION]
+    assert result.cases[-1].kind is CaseKind.ERROR_RULE
+
+
+def test_rules_follow_memo_order_when_display_rule_comes_first():
+    text = (
+        "## 処理ルール\n"
+        "- パスワードは画面に表示しない\n"
+        "* 登録済みのメールアドレスとパスワードが一致したらログイン成功\n"
+        "## 例外・エラー\n"
+        "- 一致するユーザーがいない → 「メールアドレスまたはパスワードが正しくありません」\n"
+    )
+    spec = _full_spec((), (LOGIN_RULE,), (HIDE_PASSWORD,), (NO_USER,), full_text=text)
+    result = generate(spec, "x.md")
+
+    assert [c.kind for c in result.cases] == [
+        CaseKind.DISPLAY_RULE,
+        CaseKind.RULE_SATISFIED,
+        CaseKind.RULE_UNSATISFIED,
+        CaseKind.ERROR_RULE,
+    ]
+
+
+def test_errors_section_before_rules_section_keeps_memo_order():
+    text = (
+        "## 例外・エラー\n"
+        "- 一致するユーザーがいない → 「メールアドレスまたはパスワードが正しくありません」\n"
+        "## 処理ルール\n"
+        "- 登録済みのメールアドレスとパスワードが一致したらログイン成功\n"
+    )
+    spec = _full_spec((), (LOGIN_RULE,), (), (NO_USER,), full_text=text)
+    result = generate(spec, "x.md")
+
+    assert [c.kind for c in result.cases] == [
+        CaseKind.ERROR_RULE,
+        CaseKind.RULE_SATISFIED,
+        CaseKind.RULE_UNSATISFIED,
+    ]
+
+
+def test_rules_without_located_lines_use_condition_display_error_order():
+    spec = _full_spec((), (LOGIN_RULE,), (HIDE_PASSWORD,), (NO_USER,), full_text="")
+    result = generate(spec, "x.md")
+
+    assert [c.kind for c in result.cases] == [
+        CaseKind.RULE_SATISFIED,
+        CaseKind.RULE_UNSATISFIED,
+        CaseKind.DISPLAY_RULE,
+        CaseKind.ERROR_RULE,
+    ]
+
+
+def test_full_generation_is_deterministic():
+    spec = _sample_spec()
 
     assert generate(spec, "spec_sample.md") == generate(spec, "spec_sample.md")

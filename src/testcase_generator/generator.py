@@ -5,16 +5,23 @@
 2. 下書きの並び順どおりに ID を一か所で付けて GeneratedCase にする。
 
 観点・優先度は models の対応表で決まるため、ここでは CaseKind だけを指定する（5.5）。
+入力項目のケースの後に、処理ルール・例外のケースを仕様メモの記載順で並べる（4.1〜4.3）。
+必須未入力と同じ条件の例外は、単独のケースにせず必須未入力ケースの期待結果にまとめる（4.5）。
 このモジュールは models と values だけに依存し、parser には依存しない。
 """
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from testcase_generator.models import (
     CaseKind,
+    ConditionRule,
     ConstraintKind,
+    DisplayRule,
+    ErrorRule,
     GeneratedCase,
     GenerationResult,
     InputItem,
@@ -28,6 +35,18 @@ OTHER_ITEMS_VALID: str = "他の入力項目には有効な値を入力する"
 
 NO_PRECONDITION = "-"
 EMPTY_VALUE = "未入力（空文字）"
+
+# 処理ルールと例外の生成規則（4.1〜4.3）の入力列の書式。
+RULE_SATISFIED_INPUT = "条件を満たす: {line}"
+RULE_UNSATISFIED_INPUT = "条件を満たさない: {line}"
+DISPLAY_RULE_INPUT = "ルールの対象となる操作を行う: {line}"
+# 統合規則（4.5）: 例外の条件にこの語と必須項目の名前があれば、必須未入力ケースに統合する。
+MISSING_KEYWORD = "未入力"
+
+# 記載順を full_text から復元するときの行の正規化（読み取り段階の source_line と同じ形に揃える）。
+_BULLET_PATTERN = re.compile(r"^[-*][ \t]+(.*?)[ \t]*$")
+
+Rule = ConditionRule | DisplayRule | ErrorRule
 
 
 @dataclass(frozen=True)
@@ -44,9 +63,18 @@ def generate(spec: ParsedSpec, source_name: str) -> GenerationResult:
     """同じ spec と source_name に対して常に等しい GenerationResult を返す（5.7）。"""
     # 1ケースで無効にする項目は1つだけ。他の項目がある場合は事前条件で有効値を入れる（3.8）。
     precondition = OTHER_ITEMS_VALID if len(spec.items) >= 2 else NO_PRECONDITION
+    rules = _rules_in_memo_order(spec)
+    merged = _merge_missing_errors(spec.items, rules)
+
     drafts: list[_CaseDraft] = []
     for item in spec.items:
-        drafts.extend(_item_drafts(item, precondition))
+        match = merged.get(item.name)
+        drafts.extend(_item_drafts(item, precondition, match[1] if match is not None else None))
+    # 処理ルールと例外のケースは入力項目のケースの後に、仕様メモの記載順で作る（4.1〜4.3）。
+    merged_indices = {index for index, _ in merged.values()}
+    for index, rule in enumerate(rules):
+        if index not in merged_indices:
+            drafts.extend(_rule_drafts(rule))
 
     cases = _assign_ids(drafts)
     return GenerationResult(
@@ -68,7 +96,95 @@ def _has(item: InputItem, kind: ConstraintKind) -> bool:
     return any(constraint.kind is kind for constraint in item.constraints)
 
 
-def _item_drafts(item: InputItem, precondition: str) -> list[_CaseDraft]:
+def _normalized_lines(full_text: str) -> list[str]:
+    """各行を、箇条書き記号を除き前後の空白を削った本文にする（source_line と比較するため）。"""
+    lines = []
+    for raw in full_text.splitlines():
+        line = raw.strip()
+        match = _BULLET_PATTERN.match(line)
+        lines.append(match.group(1) if match else line)
+    return lines
+
+
+def _rules_in_memo_order(spec: ParsedSpec) -> list[Rule]:
+    """条件ルール・表示ルール・例外を、仕様メモの記載順に並べる。
+
+    ParsedSpec は種類ごとに分けて保持するため、各ルールの source_line が full_text の何行目にあるかで
+    記載順を復元する。同じ本文の行が複数あれば、同じ種類の中で先のルールに先の行を対応させる。
+    1つでも行を特定できない場合は、条件ルール → 表示ルール → 例外の順（各種類の中は保持順）にする。
+    """
+    groups: tuple[tuple[Rule, ...], ...] = (spec.condition_rules, spec.display_rules, spec.error_rules)
+    in_kind_order: list[Rule] = [rule for group in groups for rule in group]
+    lines = _normalized_lines(spec.full_text)
+
+    keyed: list[tuple[int, int, Rule]] = []
+    for rank, group in enumerate(groups):
+        next_start: dict[str, int] = {}
+        for rule in group:
+            start = next_start.get(rule.source_line, 0)
+            try:
+                position = lines.index(rule.source_line, start)
+            except ValueError:
+                return in_kind_order
+            next_start[rule.source_line] = position + 1
+            keyed.append((position, rank, rule))
+    # 位置が同じになるのは別の種類が同じ行を指すときだけ。種類の順で決定的に並べる（sort は安定）。
+    keyed.sort(key=lambda entry: (entry[0], entry[1]))
+    return [rule for _, _, rule in keyed]
+
+
+def _merge_missing_errors(items: tuple[InputItem, ...], rules: list[Rule]) -> Mapping[str, tuple[int, str]]:
+    """統合規則（4.5）: 必須未入力ケースに統合する例外を、項目名ごとに決める（値は rules 内の位置とメッセージ）。
+
+    - 条件が「未入力」を含む例外について、条件に含まれる項目名のうち最も長いものの項目を対象にする
+      （「パスワード」と「確認用パスワード」のように名前が重なる場合に、短い名前へ誤って統合しない）。
+    - 対象の項目が REQUIRED を持つときだけ統合する。1つの項目には記載順で最初の例外だけを統合し、
+      残りは単独の ERROR_RULE ケースにする。
+    """
+    merged: dict[str, tuple[int, str]] = {}
+    for index, rule in enumerate(rules):
+        if not isinstance(rule, ErrorRule) or MISSING_KEYWORD not in rule.condition:
+            continue
+        matches = [item for item in items if item.name and item.name in rule.condition]
+        if not matches:
+            continue
+        target = max(matches, key=lambda item: len(item.name))  # 同じ長さなら項目順で先のもの
+        if _has(target, ConstraintKind.REQUIRED) and target.name not in merged:
+            merged[target.name] = (index, rule.message)
+    return merged
+
+
+def _rule_drafts(rule: Rule) -> list[_CaseDraft]:
+    """処理ルール・例外1つ分のケースを作る（4.1〜4.3）。事前条件は設けない。"""
+    if isinstance(rule, ConditionRule):
+        return [
+            _CaseDraft(
+                CaseKind.RULE_SATISFIED,
+                NO_PRECONDITION,
+                RULE_SATISFIED_INPUT.format(line=rule.source_line),
+                rule.result,
+            ),
+            _CaseDraft(
+                CaseKind.RULE_UNSATISFIED,
+                NO_PRECONDITION,
+                RULE_UNSATISFIED_INPUT.format(line=rule.source_line),
+                NEEDS_CONFIRMATION,
+            ),
+        ]
+    if isinstance(rule, DisplayRule):
+        return [
+            _CaseDraft(
+                CaseKind.DISPLAY_RULE,
+                NO_PRECONDITION,
+                DISPLAY_RULE_INPUT.format(line=rule.source_line),
+                rule.statement,
+            )
+        ]
+    # 期待結果は仕様メモのメッセージを一字一句そのまま使う（4.3）。
+    return [_CaseDraft(CaseKind.ERROR_RULE, NO_PRECONDITION, rule.condition, rule.message)]
+
+
+def _item_drafts(item: InputItem, precondition: str, missing_message: str | None = None) -> list[_CaseDraft]:
     """入力項目1つ分のケースを、設計の生成規則（順1〜7）の順で作る（3.1〜3.6）。
 
     同値分割（3.7）は、有効クラス＝順1、未入力＝順2、形式不正＝順3、
@@ -85,7 +201,9 @@ def _item_drafts(item: InputItem, precondition: str) -> list[_CaseDraft]:
     drafts = [draft(CaseKind.NORMAL, describe_value(item, rep), ACCEPTED)]
 
     if _has(item, ConstraintKind.REQUIRED):
-        drafts.append(draft(CaseKind.REQUIRED_MISSING, EMPTY_VALUE, NEEDS_CONFIRMATION))
+        # 統合する例外があればそのメッセージを、なければ「要確認」を期待結果にする（4.4、4.5）。
+        expected = missing_message if missing_message is not None else NEEDS_CONFIRMATION
+        drafts.append(draft(CaseKind.REQUIRED_MISSING, EMPTY_VALUE, expected))
 
     if _has(item, ConstraintKind.FORMAT):
         invalid = describe_value(item, rep, valid_format=False)
