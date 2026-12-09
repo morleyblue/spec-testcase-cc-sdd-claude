@@ -9,5 +9,93 @@
 
 **参考入力**: 仕様メモのサンプルは `examples/spec_sample.md` に置く。
 
+## Introduction
+testcase-generator は、所定の見出し構成で書かれた仕様メモ（Markdown）を読み取り、テストケース表の下書きを Markdown の表として出力するツールである。正常系に加えて、手作業で抜けやすい必須・形式・境界値・同値分割・エラーメッセージの観点を機械的に洗い出す。仕様メモの未定箇所や、期待結果を決められない箇所は推測で埋めない。それらは出力の最下部に「要確認事項」として一覧表示し、利用者が仕様メモの穴に気づいて直せるようにする。
+
+### 用語
+- **仕様メモ**: テスト対象機能の仕様を、見出し「入力項目と制約」「処理ルール」「例外・エラー」の構成で書いた Markdown ファイル。
+- **観点**: テストで確かめる切り口。洗い出しには必須、形式、境界値、同値分割、処理ルール、エラーメッセージ、表示ルールを使い、テストケース表では「正常系」「異常系」「境界値」の3分類で表す。
+- **要確認事項**: 仕様メモに「未定」「要確認」などと書かれた箇所、または仕様メモの記述だけでは期待結果を決められない箇所。
+
+## Boundary Context
+- **In scope**:
+  - 見出し構成に従った仕様メモ1件を入力として読み取る
+  - 基本観点（正常系、必須、形式、境界値、同値分割、処理ルール、エラーメッセージ、表示ルール）でテストケースを洗い出す
+  - Markdown の表でテストケース表の下書きを出力し、観点の種類から機械的に優先度を付け、最下部に要確認事項の一覧を付ける
+- **Out of scope**:
+  - 複数の入力項目を同時に誤入力するような組み合わせテストケースの生成
+  - セキュリティや性能などの非機能観点のテストケースの生成
+  - CSV や Excel など、Markdown 以外の形式での出力
+  - 見出し構成に従わない自由記述の仕様メモの解釈
+  - 生成したテストケースの実行、仕様メモの自動修正
+  - Web 画面の提供
+- **Adjacent expectations**:
+  - 仕様メモの書き手は、所定の見出し構成に従って仕様メモを作成する。
+  - 生成結果は下書きであり、テストケースとしての最終判断は利用者（SE / PL）のレビューで行う。
+
 ## Requirements
-<!-- Will be generated in /kiro-spec-requirements phase -->
+
+### Requirement 1: 仕様メモの読み込み
+**Objective:** As a テスト設計担当の SE / PL, I want 手元の仕様メモをそのまま渡してテストケース表を作らせたい, so that 仕様書からテストケースを手で書き起こす手間をなくせる
+
+#### Acceptance Criteria
+1. When 利用者が仕様メモのファイルを指定して生成を実行したとき, the testcase-generator shall 見出し「入力項目と制約」「処理ルール」「例外・エラー」の各セクションの内容を読み取る
+2. If 指定された仕様メモのファイルが存在しない、または読み込めない場合, the testcase-generator shall 対象のファイル名を含むエラーメッセージを表示し、テストケース表を出力しない
+3. If 仕様メモに3つの見出しのうち一部が存在しない場合, the testcase-generator shall 存在しない見出しの名前を警告として表示し、存在するセクションの内容だけでテストケース表を出力する
+4. If 仕様メモに想定した3つの見出しが1つも含まれない場合, then the testcase-generator shall 空のテストケース表を出力せず、仕様メモの全文を要確認事項として提示する
+5. The testcase-generator shall 入力した仕様メモのファイルを変更しない
+
+### Requirement 2: 入力項目と制約の読み取り
+**Objective:** As a テスト設計担当の SE / PL, I want 入力項目ごとの制約を漏れなく拾ってほしい, so that 制約ごとのテストケースを書き忘れない
+
+#### Acceptance Criteria
+1. When 「入力項目と制約」セクションに「項目名：制約1、制約2、…」の形式の行があるとき, the testcase-generator shall その行を1つの入力項目として扱い、項目名と各制約を読み取る
+2. The testcase-generator shall 少なくとも「必須」「形式の指定（例: メール形式）」「最小文字数（例: 8文字以上）」「最大文字数（例: 最大100文字）」の4種類の制約を識別する
+3. If 入力項目の行に識別できない制約の記述が含まれる場合, the testcase-generator shall その記述をテストケースにせず、該当する項目名と記述を要確認事項に追加する
+
+### Requirement 3: 入力項目ごとの観点の網羅
+**Objective:** As a テスト設計担当の SE / PL, I want 境界値や異常系を含む観点を機械的に洗い出してほしい, so that 手作業で起きていた観点の抜けを防げる
+
+#### Acceptance Criteria
+1. The testcase-generator shall 入力項目ごとに、すべての制約を満たす有効な値を入力する正常系のテストケースを1件以上生成する
+2. Where 入力項目に「必須」の制約がある場合, the testcase-generator shall その項目を未入力にするテストケースを生成する
+3. When 入力項目に形式の指定（メール形式など）があるとき, the testcase-generator shall 形式に合わない値を入力する異常系のテストケースを生成する
+4. Where 入力項目に最小文字数の制約がある場合, the testcase-generator shall 「最小文字数−1」と「最小文字数」の文字数の値でテストケースを生成する
+5. Where 入力項目に最大文字数の制約がある場合, the testcase-generator shall 「最大文字数」と「最大文字数＋1」の文字数の値でテストケースを生成する
+6. The testcase-generator shall 境界値のテストケースの「入力」列に、その値の文字数を明記する
+7. The testcase-generator shall 同じ入力項目について、有効な値と無効な値の同値クラスごとに代表値のテストケースを生成する
+8. The testcase-generator shall 1件のテストケースで無効な値にする入力項目を1つだけにする
+
+### Requirement 4: 処理ルールと例外・エラーの観点
+**Objective:** As a テスト設計担当の SE / PL, I want 処理ルールやエラー時の振る舞いもテストケースにしてほしい, so that 入力チェック以外の仕様も確認漏れなく検証できる
+
+#### Acceptance Criteria
+1. When 「処理ルール」セクションに条件と結果を述べたルールがあるとき, the testcase-generator shall そのルールの条件を満たす場合と満たさない場合のテストケースをそれぞれ生成する
+2. When 「処理ルール」セクションに表示に関するルール（例: パスワードを画面に表示しない）があるとき, the testcase-generator shall そのルールが守られていることを確認するテストケースを生成する
+3. When 「例外・エラー」セクションに「条件 → メッセージ」の形式の行があるとき, the testcase-generator shall その条件を発生させるテストケースを生成し、期待結果に仕様メモのメッセージを一字一句そのまま記載する
+4. If テストケースの期待結果に必要なメッセージや振る舞いが仕様メモに書かれていない場合（例: 形式不正や文字数超過のときのメッセージ）, the testcase-generator shall 期待結果を推測で埋めずに「要確認」と記載し、その内容を要確認事項に追加する
+5. While 同じ未入力の条件が「入力項目と制約」の必須制約と「例外・エラー」の両方に記載されている, the testcase-generator shall テストケースを重複して生成せず、「例外・エラー」のメッセージを期待結果とする1件のテストケースにまとめる
+
+### Requirement 5: テストケース表の出力
+**Objective:** As a テスト設計担当の SE / PL, I want レビューしやすい表形式で下書きを受け取りたい, so that 生成結果のレビューに集中できる
+
+#### Acceptance Criteria
+1. When テストケースの生成が完了したとき, the testcase-generator shall 「ID」「観点」「事前条件」「入力」「期待結果」「優先度」の列を持つ表を、Markdown の表として Markdown ファイルに出力する
+2. The testcase-generator shall 各テストケースに、出力ファイル内で重複しない連番の ID を付ける
+3. The testcase-generator shall 「観点」列に「正常系」「異常系」「境界値」のいずれか1つを記載する
+4. The testcase-generator shall 最小文字数または最大文字数の境界の文字数（最小−1、最小、最大、最大＋1）で作ったテストケースの観点を「境界値」とし、それ以外の無効な値や条件のテストケースを「異常系」、すべての制約と条件を満たすテストケースを「正常系」とする
+5. The testcase-generator shall 「優先度」列を、観点の種類だけから機械的に決める
+6. The testcase-generator shall 必須項目を未入力にするテストケースと、観点が「境界値」のテストケースの優先度を「高」とし、それ以外のテストケース（正常系、処理ルール由来、例外・エラー、形式不正など）の優先度を「中」とする
+7. When 同じ仕様メモで生成を再実行したとき, the testcase-generator shall 前回と同じ内容・同じ順序・同じ ID のテストケース表を出力する
+8. The testcase-generator shall 出力ファイルの冒頭に、生成結果が人間のレビューを前提とした下書きであること、入力した仕様メモのファイル名、観点ごとのテストケース件数を記載する
+9. If 出力先に同じ名前のファイルが既に存在する場合, the testcase-generator shall 利用者が上書きを明示的に指定しない限り、既存のファイルを上書きせずにその旨を表示する
+
+### Requirement 6: 要確認事項の一覧表示
+**Objective:** As a テスト設計担当の SE / PL, I want 仕様メモの未定箇所や曖昧な箇所を一覧で知りたい, so that 仕様メモの穴に気づいて直せる
+
+#### Acceptance Criteria
+1. When 仕様メモに「未定」「要確認」「TBD」のいずれかを含む記述があるとき, the testcase-generator shall その記述を要確認事項に追加し、記述内の値を推測したテストケースを生成しない
+2. The testcase-generator shall 出力ファイルの最下部に、テストケース表とは別に「要確認事項」の一覧を表示する
+3. The testcase-generator shall 要確認事項の各項目に、仕様メモの該当する記述と、確認が必要な理由を記載する
+4. Where 要確認の内容が特定のテストケースの期待結果に関係する場合, the testcase-generator shall その要確認事項に関係するテストケースの ID を記載する
+5. If 要確認事項が1件もない場合, the testcase-generator shall 一覧の位置に「要確認事項なし」と表示する
