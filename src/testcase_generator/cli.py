@@ -1,11 +1,12 @@
 """コマンドラインの入口。
 
-``testcase-generator SPEC_FILE [-o OUTPUT]`` として、仕様メモの読み取り → 生成 → 書式化を
+``testcase-generator SPEC_FILE [-o OUTPUT] [--force]`` として、仕様メモの読み取り → 生成 → 書式化を
 順に呼び出し、結果を Markdown ファイルに書き出す。警告・エラーは標準エラーに出し、
 終了コードで結果を返す（正常 0、入出力の問題 1、引数の誤りは argparse の既定どおり 2）。
 """
 
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -28,6 +29,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--output",
         metavar="OUTPUT",
         help=f"出力先のファイル（既定: 入力と同じ場所の〈入力名〉{OUTPUT_SUFFIX}）",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="出力先が既に存在する場合に上書きする",
     )
     return parser
 
@@ -52,11 +58,32 @@ def _read_spec(path: Path) -> str:
         return f.read()
 
 
+def _is_same_file(spec_path: Path, output_path: Path) -> bool:
+    """出力先が入力ファイルと同じファイルを指すかを判定する（1.5）。
+
+    表記の違い（``..`` など）は解決後のパスで、シンボリックリンクやハードリンクは
+    両方が存在するときに ``os.path.samefile`` で判定する。
+    """
+    if spec_path.resolve() == output_path.resolve():
+        return True
+    try:
+        return os.path.samefile(spec_path, output_path)
+    except OSError:
+        # どちらかが存在しない・調べられない場合は同じファイルではない
+        return False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """コマンドを実行し、終了コードを返す。引数の誤りは argparse が SystemExit(2) で終える。"""
     args = _build_parser().parse_args(argv)
     spec_path = Path(args.spec_file)
     output_path = Path(args.output) if args.output is not None else spec_path.with_name(spec_path.stem + OUTPUT_SUFFIX)
+
+    # 入力ファイルを書き換えないよう、読み込みより前に出力先との同一性を確かめる（1.5）。
+    # --force の有無に関係なく拒否する。
+    if _is_same_file(spec_path, output_path):
+        print("エラー: 出力先に入力ファイルは指定できません", file=sys.stderr)
+        return 1
 
     try:
         text = _read_spec(spec_path)
@@ -73,9 +100,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     content = render(generate(spec, spec_path.name))
 
+    # 既定は排他作成で書き込み、既存の出力先は上書きしない。--force 指定時だけ上書きする（5.9）。
+    # 改行は変換せずそのまま書く。
+    mode = "w" if args.force else "x"
     try:
-        # 排他作成で書き込み、既存の出力先は上書きしない（5.9）。改行は変換せずそのまま書く。
-        with open(output_path, "x", encoding="utf-8", newline="") as f:
+        with open(output_path, mode, encoding="utf-8", newline="") as f:
             f.write(content)
     except FileExistsError:
         print(

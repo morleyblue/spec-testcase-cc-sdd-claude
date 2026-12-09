@@ -183,3 +183,107 @@ def test_python_dash_m_help_exits_0() -> None:
     assert result.returncode == 0
     assert "SPEC_FILE" in result.stdout
     assert "-o" in result.stdout
+
+
+SAME_PATH_ERROR = "エラー: 出力先に入力ファイルは指定できません\n"
+
+
+def test_existing_output_is_replaced_with_force(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    spec = _copy_sample(tmp_path)
+    output = tmp_path / "spec_sample_testcases.md"
+    output.write_bytes(b"existing\n")
+
+    code = main([str(spec), "--force"])
+
+    assert code == 0
+    assert output.read_bytes() == _expected_output(SAMPLE.read_text(encoding="utf-8"), "spec_sample.md").encode("utf-8")
+    captured = capsys.readouterr()
+    assert captured.out == f"出力しました: {output}\n"
+    assert captured.err == ""
+
+
+def test_force_with_specified_output_replaces_it(tmp_path: Path) -> None:
+    spec = _copy_sample(tmp_path)
+    output = tmp_path / "custom.md"
+    output.write_text("old content that is longer than nothing\n" * 50, encoding="utf-8")
+
+    assert main([str(spec), "-o", str(output), "--force"]) == 0
+
+    assert output.read_text(encoding="utf-8") == _expected_output(spec.read_text(encoding="utf-8"), "spec_sample.md")
+
+
+def test_input_file_is_not_modified_with_force(tmp_path: Path) -> None:
+    spec = _copy_sample(tmp_path)
+    before = spec.read_bytes()
+    (tmp_path / "spec_sample_testcases.md").write_bytes(b"existing\n")
+
+    assert main([str(spec), "--force"]) == 0
+
+    assert spec.read_bytes() == before
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["no-force", "force"])
+def test_output_same_as_input_is_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str], force: bool) -> None:
+    spec = _copy_sample(tmp_path)
+    before = spec.read_bytes()
+    argv = [str(spec), "-o", str(spec)] + (["--force"] if force else [])
+
+    code = main(argv)
+
+    assert code == 1
+    assert spec.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["spec_sample.md"]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == SAME_PATH_ERROR
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["no-force", "force"])
+def test_output_same_as_input_with_different_spelling_is_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], force: bool
+) -> None:
+    spec_dir = tmp_path / "dir"
+    spec_dir.mkdir()
+    spec = _copy_sample(spec_dir)
+    before = spec.read_bytes()
+    other_spelling = str(tmp_path / "dir" / ".." / "dir" / "spec_sample.md")
+    argv = [str(spec), "-o", other_spelling] + (["--force"] if force else [])
+
+    code = main(argv)
+
+    assert code == 1
+    assert spec.read_bytes() == before
+    assert sorted(p.name for p in spec_dir.iterdir()) == ["spec_sample.md"]
+    assert capsys.readouterr().err == SAME_PATH_ERROR
+
+
+def test_output_symlink_to_input_is_rejected_with_force(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    spec = _copy_sample(tmp_path)
+    before = spec.read_bytes()
+    link = tmp_path / "link.md"
+    try:
+        link.symlink_to(spec)
+    except (OSError, NotImplementedError):
+        pytest.skip("シンボリックリンクを作れない環境")
+
+    code = main([str(spec), "-o", str(link), "--force"])
+
+    assert code == 1
+    assert spec.read_bytes() == before
+    assert capsys.readouterr().err == SAME_PATH_ERROR
+
+
+def test_output_hard_link_to_input_is_rejected_with_force(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    spec = _copy_sample(tmp_path)
+    before = spec.read_bytes()
+    link = tmp_path / "hard.md"
+    try:
+        link.hardlink_to(spec)
+    except (OSError, NotImplementedError):
+        pytest.skip("ハードリンクを作れない環境")
+
+    code = main([str(spec), "-o", str(link), "--force"])
+
+    assert code == 1
+    assert spec.read_bytes() == before
+    assert capsys.readouterr().err == SAME_PATH_ERROR
