@@ -299,3 +299,88 @@ def test_conflicting_constraints_do_not_crash(tmp_path: Path, capsys: pytest.Cap
     output = (tmp_path / "memo_testcases.md").read_text(encoding="utf-8")
     assert output.count("制約どうしが矛盾している、または制約を満たす値を作れない") == 2
     assert "Traceback" not in capsys.readouterr().err
+
+
+# --- 出力ファイルを書き込めない場合（5.10） ---
+
+
+def test_missing_output_directory_is_an_error_without_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = _copy_sample(tmp_path)
+    output = tmp_path / "nodir" / "out.md"
+
+    code = main([str(spec), "-o", str(output)])
+
+    assert code == 1
+    assert not output.exists()
+    assert not output.parent.exists()
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"エラー: 出力先に書き込めません: {output}（出力先のフォルダが見つかりません）\n"
+
+
+def test_missing_output_directory_with_force_is_the_same_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spec = _copy_sample(tmp_path)
+    output = tmp_path / "nodir" / "out.md"
+
+    code = main([str(spec), "-o", str(output), "--force"])
+
+    assert code == 1
+    assert not output.exists()
+    assert capsys.readouterr().err.startswith(f"エラー: 出力先に書き込めません: {output}（")
+
+
+def test_directory_as_output_with_force_is_an_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    spec = _copy_sample(tmp_path)
+    output = tmp_path / "outdir"
+    output.mkdir()
+
+    code = main([str(spec), "-o", str(output), "--force"])
+
+    assert code == 1
+    assert output.is_dir()
+    assert capsys.readouterr().err == f"エラー: 出力先に書き込めません: {output}（ディレクトリです）\n"
+
+
+def test_failure_while_writing_removes_partial_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    import errno
+
+    import testcase_generator.cli as cli
+
+    class _FailingWriter:
+        def __init__(self, file):
+            self._file = file
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            self._file.close()
+            return False
+
+        def write(self, text: str) -> int:
+            self._file.write(text[:10])  # 途中まで書いてから失敗する
+            self._file.flush()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    real_open = builtins.open
+
+    def fake_open(path, mode="r", *args, **kwargs):
+        file = real_open(path, mode, *args, **kwargs)
+        return _FailingWriter(file) if "x" in mode or "w" in mode else file
+
+    monkeypatch.setattr(cli, "open", fake_open, raising=False)
+    spec = _copy_sample(tmp_path)
+    output = tmp_path / "out.md"
+
+    code = main([str(spec), "-o", str(output)])
+
+    assert code == 1
+    assert not output.exists()
+    assert capsys.readouterr().err == f"エラー: 出力先に書き込めません: {output}（No space left on device）\n"

@@ -52,6 +52,35 @@ def _read_reason(error: Exception) -> str:
     return str(error)
 
 
+def _write_reason(error: OSError) -> str:
+    if isinstance(error, FileNotFoundError):
+        return "出力先のフォルダが見つかりません"
+    if isinstance(error, IsADirectoryError):
+        return "ディレクトリです"
+    if isinstance(error, PermissionError):
+        return "書き込みの権限がありません"
+    return error.strerror or str(error)
+
+
+def _write_output(path: Path, content: str, *, force: bool) -> None:
+    """出力ファイルを書く。既定は排他作成で、--force 指定時だけ上書きする（5.9）。改行は変換しない。
+
+    開けない場合は OSError（既存なら FileExistsError）をそのまま送出する。開いた後に書き込みで失敗した
+    場合は、作りかけのファイルを削除してから OSError を送出する（5.10）。
+    """
+    mode = "w" if force else "x"
+    file = open(path, mode, encoding="utf-8", newline="")
+    try:
+        with file as f:
+            f.write(content)
+    except OSError:
+        try:
+            os.remove(path)
+        except OSError:
+            pass  # 削除できなくても、元の書き込みエラーを報告する
+        raise
+
+
 def _read_spec(path: Path) -> str:
     # 読み取り専用で開く（1.5）。BOM 付き UTF-8 も受け付ける。
     with open(path, encoding="utf-8-sig", newline="") as f:
@@ -100,17 +129,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     content = render(generate(spec, spec_path.name))
 
-    # 既定は排他作成で書き込み、既存の出力先は上書きしない。--force 指定時だけ上書きする（5.9）。
-    # 改行は変換せずそのまま書く。
-    mode = "w" if args.force else "x"
     try:
-        with open(output_path, mode, encoding="utf-8", newline="") as f:
-            f.write(content)
+        _write_output(output_path, content, force=args.force)
     except FileExistsError:
         print(
             f"エラー: 出力先が既に存在します: {output_path}。上書きする場合は --force を指定してください",
             file=sys.stderr,
         )
+        return 1
+    except OSError as error:
+        # フォルダがない・権限がないなど。トレースバックを出さずに理由を示す（5.10）。
+        print(f"エラー: 出力先に書き込めません: {output_path}（{_write_reason(error)}）", file=sys.stderr)
         return 1
 
     print(f"出力しました: {output_path}")
