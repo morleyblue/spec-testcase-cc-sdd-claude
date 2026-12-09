@@ -126,6 +126,7 @@ flowchart TD
     Render --> CheckOutput
     CheckOutput -->|既存かつ上書き指定なし| ErrExists
     CheckOutput --> WriteFile
+    WriteFile -->|書き込めない| ErrWrite
 ```
 
 - 出力先の存在確認は書き込み直前に行い、書き込みは排他作成（`x` モード）とする。`--force` 指定時のみ上書きする（5.9）。
@@ -143,6 +144,7 @@ flowchart TD
 | 2.1 | 「項目名：制約」行の読み取り | SpecParser | `InputItem` | Parse |
 | 2.2 | 4種類の制約の識別 | SpecParser | `ConstraintKind` | Parse |
 | 2.3 | 識別できない制約 → 要確認 | SpecParser | `PendingReason.UNRECOGNIZED_CONSTRAINT` | Parse |
+| 2.4 | 矛盾した制約 → 要確認、形式・文字数のケースを作らない | CaseGenerator | `PendingReason.CONFLICTING_CONSTRAINTS` | Generate |
 | 3.1 | 正常系ケース | CaseGenerator, ValueFactory | `CaseKind.NORMAL` | Generate |
 | 3.2 | 必須未入力ケース | CaseGenerator | `CaseKind.REQUIRED_MISSING` | Generate |
 | 3.3 | 形式不正ケース | CaseGenerator, ValueFactory | `CaseKind.FORMAT_INVALID` | Generate |
@@ -165,6 +167,7 @@ flowchart TD
 | 5.7 | 再実行で同一出力 | CaseGenerator, MarkdownRenderer | 決定的な順序、日時を出力しない | Generate, Render |
 | 5.8 | 冒頭の記載事項 | MarkdownRenderer | `render` | Render |
 | 5.9 | 既存ファイルを上書きしない | Cli | `--force` | ErrExists |
+| 5.10 | 書き込めない → エラー、作りかけを残さない | Cli | `main` | ErrWrite |
 | 6.1 | 未定マーカー → 要確認、推測しない | SpecParser | `PendingReason.MARKED_UNDECIDED` | Parse |
 | 6.2 | 最下部に要確認一覧 | MarkdownRenderer | `render` | Render |
 | 6.3 | 該当記述と理由 | models, MarkdownRenderer | `PendingItem` | Render |
@@ -178,9 +181,9 @@ flowchart TD
 | models | Types | 共有型と観点・優先度の対応表 | 5.3, 5.4, 5.5, 5.6, 6.3 | なし | State |
 | ValueFactory | Core | 制約から入力値の表記を作る | 3.1, 3.3, 3.4, 3.5, 3.6 | models (P0) | Service |
 | SpecParser | Core | 仕様メモ本文の読み取り | 1.1, 1.3, 1.4, 2.1, 2.2, 2.3, 4.1, 4.2, 4.3, 6.1 | models (P0) | Service |
-| CaseGenerator | Core | ケース生成、重複統合、順序と ID | 1.4, 3.1〜3.8, 4.1〜4.5, 5.2, 5.7, 6.4 | models (P0), ValueFactory (P0) | Service |
+| CaseGenerator | Core | ケース生成、重複統合、順序と ID | 1.4, 2.4, 3.1〜3.8, 4.1〜4.5, 5.2, 5.7, 6.4 | models (P0), ValueFactory (P0) | Service |
 | MarkdownRenderer | Core | 出力 Markdown の書式 | 1.4, 5.1, 5.7, 5.8, 6.2, 6.3, 6.5 | models (P0) | Service |
-| Cli | Runtime | 引数、入出力、警告、終了コード | 1.2, 1.3, 1.5, 5.1, 5.9 | 全コンポーネント (P0) | Service |
+| Cli | Runtime | 引数、入出力、警告、終了コード | 1.2, 1.3, 1.5, 5.1, 5.9, 5.10 | 全コンポーネント (P0) | Service |
 
 ### Types
 
@@ -193,6 +196,7 @@ flowchart TD
 
 **Responsibilities & Constraints**
 - すべての dataclass は `frozen=True`。コレクションは `tuple` を使う（決定性と不変性のため）。
+- 処理ルールと例外の記載順は `ParsedSpec.rules` の並びだけで表す。種類ごとの一覧は `rules` から導くプロパティとし、別に保持しない（記載順の情報を失わず、二重に持たないため）。
 - 観点・優先度はこのモジュールの対応表だけで決める。他のモジュールは観点・優先度を直接指定してはならない（5.5）。
 
 **Contracts**: State [x]
@@ -236,6 +240,7 @@ class PendingReason(Enum):
     MARKED_UNDECIDED = "仕様メモに未定・要確認と書かれている"
     UNRECOGNIZED_CONSTRAINT = "制約の書き方を識別できない"
     UNRECOGNIZED_LINE = "行の書き方を読み取れない"
+    CONFLICTING_CONSTRAINTS = "制約どうしが矛盾している、または制約を満たす値を作れない"
     EXPECTED_UNKNOWN = "期待結果（メッセージや振る舞い）が仕様メモに書かれていない"
     NO_HEADINGS = "想定した見出しが1つもないため、仕様メモ全体を読み取れない"
 
@@ -245,16 +250,22 @@ class PendingItem:
     reason: PendingReason
     related_case_ids: tuple[str, ...] = ()
 
+Rule = ConditionRule | DisplayRule | ErrorRule
+
 @dataclass(frozen=True)
 class ParsedSpec:
     items: tuple[InputItem, ...]
-    condition_rules: tuple[ConditionRule, ...]
-    display_rules: tuple[DisplayRule, ...]
-    error_rules: tuple[ErrorRule, ...]
+    rules: tuple[Rule, ...]                   # 処理ルール・表示ルール・例外を仕様メモの記載順で保持する
     pending: tuple[PendingItem, ...]          # 読み取り段階で見つかった要確認事項
     missing_headings: tuple[str, ...]         # 見つからなかった見出し名（仕様メモ上の順）
     found_any_heading: bool
     full_text: str
+    @property
+    def condition_rules(self) -> tuple[ConditionRule, ...]: ...   # rules から ConditionRule だけを記載順で取り出す
+    @property
+    def display_rules(self) -> tuple[DisplayRule, ...]: ...       # 同上（DisplayRule）
+    @property
+    def error_rules(self) -> tuple[ErrorRule, ...]: ...           # 同上（ErrorRule）
 
 class CaseKind(Enum):
     NORMAL = auto()
@@ -343,7 +354,7 @@ def describe_value(item: InputItem, length: int, *, valid_format: bool = True) -
           describe_value(email_item, 56, valid_format=False) -> 'a×45example.com（@なし、56文字）'
           未知の形式: '電話番号形式を満たす値（12文字）'"""
 ```
-- Preconditions: `length >= 1`。
+- Preconditions: `length >= 1`。呼び出し側（CaseGenerator）は、2.4 に該当する項目（文字数 0 の制約を含む）について呼び出さないことでこれを保証する。
 - Postconditions: 戻り値は必ず「（…N文字）」で終わる。既知形式で N 文字ちょうどの例が作れない場合（例: メール形式で N < 13）は、説明文「メール形式を満たす値（N文字）」を返す。
 
 #### SpecParser（`parser.py`）
@@ -378,6 +389,8 @@ def parse_spec(text: str) -> ParsedSpec: ...
 | 処理ルール行 | 「表示」を含む → DisplayRule。そうでなく `RULE_CONJUNCTIONS` のいずれかを含む → ConditionRule（最初に現れた接続語より後ろを `result` とする） | `UNRECOGNIZED_LINE` |
 | 例外行 | `→` または `->` で条件とメッセージに分ける。メッセージの前後の `「」` だけを除く | `UNRECOGNIZED_LINE` |
 
+- 処理ルール行と例外行は、読み取った順に `rules` に入れる。仕様メモのセクションの並びが入れ替わっていても、仕様メモの上からの順になる。
+- 制約どうしの矛盾は判定しない（2.4 は CaseGenerator が判定する）。読み取り段階では個々の制約が識別できるかだけを見る。
 - 見出しが1つも見つからない場合: `found_any_heading=False`、`pending` は空、`full_text` に全文を保持する（1.4 の要確認事項は CaseGenerator が作る）。
 - `missing_headings` には見つからなかった見出し名を `EXPECTED_HEADINGS` の順で入れる（1.3）。
 
@@ -399,6 +412,14 @@ def generate(spec: ParsedSpec, source_name: str) -> GenerationResult: ...
 ```
 - Postconditions: 同じ `spec` と `source_name` に対して常に等しい `GenerationResult` を返す（5.7）。
 
+**制約の矛盾（2.4）**: 次のいずれかに当たる入力項目は「制約が矛盾する項目」とする。
+- MIN_LENGTH または MAX_LENGTH の文字数が 0
+- FORMAT、MIN_LENGTH、MAX_LENGTH のいずれかが同じ項目に2つ以上ある
+- 最小文字数 > 最大文字数
+- 既知形式の最短長（例: メール形式は13文字）> 最大文字数
+
+制約が矛盾する項目では、下表の順1・3〜7 を作らず、順2（REQUIRED があるとき）だけを作る。あわせて、その項目の `source_line` を該当記述とする `CONFLICTING_CONSTRAINTS` の PendingItem（関係するケースなし）を1件作る。
+
 **入力項目ごとの生成規則**（仕様メモの項目順に、各項目について上から順に生成する）
 | 順 | 条件 | CaseKind | 入力 | 期待結果 |
 |----|------|----------|------|----------|
@@ -415,7 +436,7 @@ def generate(spec: ParsedSpec, source_name: str) -> GenerationResult: ...
 - 入力列は `項目名 = 値の表記` とする。
 - **同値分割（3.7）**: 有効クラス＝順1、無効クラス「未入力」＝順2、「形式不正」＝順3、「文字数不足」＝順4、「文字数超過」＝順7 を代表値とし、専用のケースは作らない。
 
-**処理ルールと例外の生成規則**（入力項目のケースの後に、仕様メモの記載順で生成する）
+**処理ルールと例外の生成規則**（入力項目のケースの後に、`ParsedSpec.rules` の順＝仕様メモの記載順で生成する。本文から順序を探し直さない）
 | 対象 | CaseKind | 入力 | 期待結果 |
 |------|----------|------|----------|
 | ConditionRule | RULE_SATISFIED | 「条件を満たす: 〈元の行〉」 | `result` |
@@ -430,7 +451,7 @@ def generate(spec: ParsedSpec, source_name: str) -> GenerationResult: ...
 **ID と要確認事項**
 - ID は生成順に `TC-001` から振る。1000件以上になる場合は桁数を全件で揃えて広げる（5.2）。
 - 期待結果が `要確認` のケースごとに `EXPECTED_UNKNOWN` の PendingItem を作り、`related_case_ids` にそのケースの ID を入れる（4.4、6.4）。
-- 要確認事項の順序: 読み取り段階のもの（仕様メモの出現順） → 生成段階のもの（ID 順）。
+- 要確認事項の順序: 読み取り段階のもの（仕様メモの出現順） → 制約の矛盾（項目順） → 期待結果が不明なもの（ID 順）。
 - `found_any_heading=False` のとき: ケースは0件、`table_available=False`、要確認事項は `full_text` を該当記述とする `NO_HEADINGS` の1件だけ（1.4）。
 
 #### MarkdownRenderer（`renderer.py`）
@@ -504,15 +525,16 @@ testcase-generator SPEC_FILE [-o OUTPUT] [--force]
 | 入力ファイルがない・読めない・UTF-8 でない | `エラー: 仕様メモを読み込めません: 〈ファイル名〉（〈理由〉）` | 1 |
 | 出力先が既に存在し `--force` なし | `エラー: 出力先が既に存在します: 〈パス〉。上書きする場合は --force を指定してください` | 1 |
 | 出力先が入力ファイルと同じ | `エラー: 出力先に入力ファイルは指定できません` | 1 |
+| 出力ファイルを書き込めない（フォルダがない、権限がないなど） | `エラー: 出力先に書き込めません: 〈パス〉（〈理由〉）` | 1 |
 | 引数の誤り | argparse の既定メッセージ | 2 |
 
-- エラー時は出力ファイルを作らない（1.2）。
+- エラー時は出力ファイルを作らない（1.2）。書き込みの途中で失敗した場合は、作りかけの出力ファイルを削除する（5.10）。
 
 ## Error Handling
 
 ### Error Strategy
 - 入力ファイルと出力先の問題は、CLI 層で早期に検出して終了コード 1 で止める（Fail Fast）。
-- 仕様メモの内容の問題（見出し欠落、読み取れない行、未定事項）はエラーにしない。読み取れた範囲で生成を続け、要確認事項と警告で知らせる（Graceful Degradation）。生成結果を最大限残しつつ、穴を利用者に見せるためである。
+- 仕様メモの内容の問題（見出し欠落、読み取れない行、未定事項、矛盾した制約）はエラーにしない。読み取れた範囲で生成を続け、要確認事項と警告で知らせる（Graceful Degradation）。生成結果を最大限残しつつ、穴を利用者に見せるためである。
 
 ### Monitoring
 - CLI ツールのため、ログ基盤は持たない。警告・エラーは標準エラーに出す。
@@ -522,12 +544,12 @@ testcase-generator SPEC_FILE [-o OUTPUT] [--force]
 ### Unit Tests
 - `test_models.py`: `VIEWPOINT_BY_KIND` と `PRIORITY_BY_KIND` がすべての `CaseKind` を網羅し、必須未入力と境界値だけが「高」であること（5.4〜5.6）。
 - `test_values.py`: `describe_value` が指定文字数ちょうどの値を表し、必ず文字数を明記すること。メール形式の有効値・形式不正値、短すぎて例を作れない場合の説明文（3.3〜3.6）。
-- `test_parser.py`: サンプルの3見出し・2項目・制約4種類の読み取り（1.1、2.1、2.2）。識別できない制約、矢印のない例外行、未定マーカーが要確認事項に振り分けられ、ケースの元にならないこと（2.3、6.1）。見出しの一部欠落と全欠落（1.3、1.4）。
-- `test_generator.py`: 最小1文字のとき最小−1を作らないこと、境界値の4ケース（3.4、3.5）。必須と例外の重複統合（4.5）。1ケース1無効項目の事前条件（3.8）。期待結果「要確認」と要確認事項の ID の対応（4.4、6.4）。
+- `test_parser.py`: サンプルの3見出し・2項目・制約4種類の読み取り（1.1、2.1、2.2）。処理ルールと例外が記載順で `rules` に入ること。識別できない制約、矢印のない例外行、未定マーカーが要確認事項に振り分けられ、ケースの元にならないこと（2.3、6.1）。見出しの一部欠落と全欠落（1.3、1.4）。
+- `test_generator.py`: 最小1文字のとき最小−1を作らないこと、境界値の4ケース（3.4、3.5）。必須と例外の重複統合（4.5）。1ケース1無効項目の事前条件（3.8）。期待結果「要確認」と要確認事項の ID の対応（4.4、6.4）。制約が矛盾する4つの場合のそれぞれで、形式・文字数のケースを作らず要確認事項を作り、必須未入力のケースは残ること（2.4）。見出しより前に同じ本文の行があっても、ルールと例外の順序が変わらないこと。
 - `test_renderer.py`: 6列の見出し行、冒頭の記載事項、`|` のエスケープ、要確認事項なしの表示、見出しなしのときに表を出さないこと（5.1、5.8、6.2、6.5、1.4）。
 
 ### Integration Tests
-- `test_cli.py`: 存在しないファイルでエラー終了し出力ファイルを作らないこと（1.2）。既存の出力先を `--force` なしで上書きしないこと、`--force` で上書きすること（5.9）。実行前後で入力ファイルのバイト列が変わらないこと、出力先に入力と同じパスを指定すると拒否すること（1.5）。見出し欠落時の警告が標準エラーに出ること（1.3）。
+- `test_cli.py`: 存在しないファイルでエラー終了し出力ファイルを作らないこと（1.2）。既存の出力先を `--force` なしで上書きしないこと、`--force` で上書きすること（5.9）。実行前後で入力ファイルのバイト列が変わらないこと、出力先に入力と同じパスを指定すると拒否すること（1.5）。見出し欠落時の警告が標準エラーに出ること（1.3）。出力先のフォルダがないときに、出力先と理由を含むエラーで終了コード 1 になり、トレースバックを出さず、ファイルを作らないこと（5.10）。矛盾した制約を含む仕様メモでも終了コード 0 で出力されること（2.4）。
 
 ### E2E / Golden Tests
 - `test_golden.py`: `examples/spec_sample.md` の出力が `tests/fixtures/spec_sample_testcases.md` と完全一致すること。同じ入力で2回実行した出力が完全一致すること（5.7）。期待出力はユーザーのレビューを経て確定する。
