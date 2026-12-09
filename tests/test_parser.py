@@ -1,14 +1,15 @@
-"""SpecParser（parser.py）のテスト: 見出しによるセクション分割、箇条書き行、未定マーカー（1.1、1.3、1.4、6.1）。"""
+"""SpecParser（parser.py）のテスト: 見出しによるセクション分割、箇条書き行、未定マーカー、入力項目行と制約（1.1、1.3、1.4、2.1〜2.3、6.1）。"""
 
 from pathlib import Path
 
 import pytest
 
-from testcase_generator.models import PendingItem, PendingReason
+from testcase_generator.models import Constraint, ConstraintKind, InputItem, PendingItem, PendingReason
 from testcase_generator.parser import EXPECTED_HEADINGS, UNDECIDED_MARKERS, parse_spec
 
 SAMPLE = Path(__file__).resolve().parent.parent / "examples" / "spec_sample.md"
 LOCK_LINE = "※失敗が何回続いたらロックするかは未定（要確認にしたい例）"
+REQUIRED = Constraint(ConstraintKind.REQUIRED)
 
 
 def test_constants_follow_design():
@@ -126,14 +127,16 @@ def test_undecided_check_applies_to_non_bullet_lines_before_unrecognized():
     assert spec.pending == (PendingItem("この節は全体が未定", PendingReason.MARKED_UNDECIDED),)
 
 
-def test_undecided_lines_produce_no_items_or_rules():
+def test_undecided_lines_and_constraints_produce_no_rules_or_constraints():
     text = (
         "## 入力項目と制約\n- 氏名：必須、TBD\n"
         "## 処理ルール\n- 3回失敗したら未定\n"
         "## 例外・エラー\n- 未定 → 「エラー」\n"
     )
     spec = parse_spec(text)
-    assert spec.items == ()
+    # 未定の制約は制約にならない（項目と他の制約は残る）
+    assert spec.items == (InputItem("氏名", (REQUIRED,), "氏名：必須、TBD"),)
+    assert spec.pending[0] == PendingItem("氏名：TBD", PendingReason.MARKED_UNDECIDED)
     assert spec.condition_rules == ()
     assert spec.display_rules == ()
     assert spec.error_rules == ()
@@ -169,3 +172,145 @@ def test_parser_does_not_import_generator():
 
     source = Path(parser.__file__).read_text(encoding="utf-8")
     assert "generator" not in source.replace("testcase_generator", "")
+
+
+# --- 入力項目の行と制約（2.1、2.2、2.3、6.1） ---
+
+
+
+def _items_section(*lines: str):
+    return parse_spec("## 入力項目と制約\n" + "".join(f"{line}\n" for line in lines))
+
+
+def test_sample_spec_yields_two_items_with_four_constraint_kinds():
+    spec = parse_spec(SAMPLE.read_text(encoding="utf-8"))
+    assert spec.items == (
+        InputItem(
+            name="メールアドレス",
+            constraints=(
+                REQUIRED,
+                Constraint(ConstraintKind.FORMAT, format_name="メール"),
+                Constraint(ConstraintKind.MAX_LENGTH, length=100),
+            ),
+            source_line="メールアドレス：必須、メール形式、最大100文字",
+        ),
+        InputItem(
+            name="パスワード",
+            constraints=(
+                REQUIRED,
+                Constraint(ConstraintKind.MIN_LENGTH, length=8),
+                Constraint(ConstraintKind.MAX_LENGTH, length=64),
+            ),
+            source_line="パスワード：必須、8文字以上、最大64文字",
+        ),
+    )
+    # 入力項目のセクションからは要確認事項が出ない（サンプルの要確認はロック回数の行だけ）
+    assert [p.source_text for p in spec.pending] == [LOCK_LINE]
+
+
+@pytest.mark.parametrize("text", ["100文字以下", "100文字以内", "最大100文字"])
+def test_max_length_variants(text):
+    spec = _items_section(f"- 氏名：{text}")
+    assert spec.items[0].constraints == (Constraint(ConstraintKind.MAX_LENGTH, length=100),)
+    assert spec.pending == ()
+
+
+def test_format_name_is_text_before_keishiki():
+    spec = _items_section("- 電話：電話番号形式")
+    assert spec.items[0].constraints == (Constraint(ConstraintKind.FORMAT, format_name="電話番号"),)
+
+
+def test_half_width_colon_and_comma_are_accepted_and_spaces_trimmed():
+    spec = _items_section("* 氏名 : 必須 , 2文字以上、 最大20文字 ")
+    assert spec.items == (
+        InputItem(
+            name="氏名",
+            constraints=(
+                REQUIRED,
+                Constraint(ConstraintKind.MIN_LENGTH, length=2),
+                Constraint(ConstraintKind.MAX_LENGTH, length=20),
+            ),
+            source_line="氏名 : 必須 , 2文字以上、 最大20文字",
+        ),
+    )
+    assert spec.pending == ()
+
+
+def test_unrecognized_constraint_goes_to_pending_and_others_stay_valid():
+    spec = _items_section("- 氏名：必須、全角のみ、最大20文字")
+    assert spec.items == (
+        InputItem(
+            name="氏名",
+            constraints=(REQUIRED, Constraint(ConstraintKind.MAX_LENGTH, length=20)),
+            source_line="氏名：必須、全角のみ、最大20文字",
+        ),
+    )
+    assert spec.pending == (PendingItem("氏名：全角のみ", PendingReason.UNRECOGNIZED_CONSTRAINT),)
+
+
+def test_undecided_marker_is_judged_per_constraint():
+    spec = _items_section("- 氏名：必須、最大文字数は未定、2文字以上、形式はTBD")
+    assert spec.items == (
+        InputItem(
+            name="氏名",
+            constraints=(REQUIRED, Constraint(ConstraintKind.MIN_LENGTH, length=2)),
+            source_line="氏名：必須、最大文字数は未定、2文字以上、形式はTBD",
+        ),
+    )
+    assert spec.pending == (
+        PendingItem("氏名：最大文字数は未定", PendingReason.MARKED_UNDECIDED),
+        PendingItem("氏名：形式はTBD", PendingReason.MARKED_UNDECIDED),
+    )
+
+
+def test_undecided_constraint_is_not_read_as_constraint_even_if_pattern_matches():
+    # 「要確認形式」は (.+)形式 に当てはまるが、未定マーカーの判定を先に行う
+    spec = _items_section("- 氏名：必須、要確認形式")
+    assert spec.items[0].constraints == (REQUIRED,)
+    assert spec.pending == (PendingItem("氏名：要確認形式", PendingReason.MARKED_UNDECIDED),)
+
+
+def test_item_name_with_marker_makes_whole_line_undecided():
+    spec = _items_section("- 項目名は未定：必須、最大10文字")
+    assert spec.items == ()
+    assert spec.pending == (PendingItem("項目名は未定：必須、最大10文字", PendingReason.MARKED_UNDECIDED),)
+
+
+def test_item_with_no_recognized_constraint_is_still_emitted():
+    spec = _items_section("- 備考：自由入力、文字数はTBD")
+    assert spec.items == (InputItem("備考", (), "備考：自由入力、文字数はTBD"),)
+    assert spec.pending == (
+        PendingItem("備考：自由入力", PendingReason.UNRECOGNIZED_CONSTRAINT),
+        PendingItem("備考：文字数はTBD", PendingReason.MARKED_UNDECIDED),
+    )
+
+
+def test_line_without_colon_is_unrecognized_line():
+    spec = _items_section("- メールアドレスは必須")
+    assert spec.items == ()
+    assert spec.pending == (PendingItem("メールアドレスは必須", PendingReason.UNRECOGNIZED_LINE),)
+
+
+def test_line_without_colon_but_with_marker_is_undecided():
+    spec = _items_section("- 入力項目は未定")
+    assert spec.pending == (PendingItem("入力項目は未定", PendingReason.MARKED_UNDECIDED),)
+
+
+@pytest.mark.parametrize("line", ["- ：必須", "- 氏名：", "- 氏名：、 ,"])
+def test_empty_name_or_empty_constraints_is_unrecognized_line(line):
+    spec = _items_section(line)
+    assert spec.items == ()
+    assert spec.pending == (PendingItem(line[2:], PendingReason.UNRECOGNIZED_LINE),)
+
+
+def test_items_keep_source_order_and_pending_interleaves_in_order():
+    spec = _items_section("- A：必須", "- B：謎", "- C：最大5文字")
+    assert [i.name for i in spec.items] == ["A", "B", "C"]
+    assert spec.items[1].constraints == ()
+    assert spec.pending == (PendingItem("B：謎", PendingReason.UNRECOGNIZED_CONSTRAINT),)
+
+
+def test_other_sections_keep_whole_line_undecided_check():
+    spec = parse_spec("## 処理ルール\n- 氏名：必須、未定\n")
+    assert spec.items == ()
+    assert spec.pending == (PendingItem("氏名：必須、未定", PendingReason.MARKED_UNDECIDED),)

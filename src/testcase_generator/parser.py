@@ -4,6 +4,8 @@
 - 読み取りパターンはモジュール先頭の定数に集約する。
 - 1行ごとの判定順: 空行は無視 → 未定マーカー（MARKED_UNDECIDED）→ 箇条書きでない行（UNRECOGNIZED_LINE）
   → セクションごとの行ハンドラ。未定マーカーの判定は行の種類の判定より必ず先に行う。
+- 例外: 「入力項目と制約」の箇条書き行は、未定マーカーを制約の単位で判定する（設計の読み取り規則）。
+  そのため行全体の判定を飛ばして行ハンドラに渡し、ハンドラの中で項目名・制約ごとに判定する。
 """
 
 from __future__ import annotations
@@ -15,6 +17,8 @@ from types import MappingProxyType
 
 from testcase_generator.models import (
     ConditionRule,
+    Constraint,
+    ConstraintKind,
     DisplayRule,
     ErrorRule,
     InputItem,
@@ -31,6 +35,20 @@ HEADING_PATTERN = re.compile(r"^#{1,6}[ \t]+(.*?)[ \t]*$")
 # 行頭の `-` または `*` + 空白。グループ1が箇条書きの本文。
 BULLET_PATTERN = re.compile(r"^[-*][ \t]+(.*?)[ \t]*$")
 
+# 入力項目行: 最初の全角・半角コロンで項目名と制約列に分ける。制約は「、」または「,」で区切る。
+ITEM_COLON_PATTERN = re.compile(r"[：:]")
+CONSTRAINT_SEPARATOR_PATTERN = re.compile(r"[、,]")
+# 制約の識別（前後の空白を除いた制約の記述全体と一致させる）。
+REQUIRED_PATTERN = re.compile(r"必須")
+FORMAT_PATTERN = re.compile(r"(.+)形式")
+MIN_LENGTH_PATTERN = re.compile(r"(\d+)文字以上")
+MAX_LENGTH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"最大(\d+)文字"),
+    re.compile(r"(\d+)文字(?:以下|以内)"),
+)
+# 制約単位の要確認事項の該当記述: 「項目名：制約の記述」
+PENDING_CONSTRAINT_TEXT = "{name}：{constraint}"
+
 
 @dataclass
 class _Accumulator:
@@ -46,7 +64,8 @@ class _Accumulator:
         self.pending.append(PendingItem(source_text=source_text, reason=reason))
 
 
-# セクションの行ハンドラ: 未定マーカーを含まない箇条書き行の本文を受け取り、結果に振り分ける。
+# セクションの行ハンドラ: 箇条書き行の本文を受け取り、結果に振り分ける。
+# 未定マーカーを含む行は渡されない（_PER_PART_UNDECIDED_SECTIONS のセクションを除く。そこではハンドラが判定する）。
 SectionLineHandler = Callable[[str, _Accumulator], None]
 
 
@@ -54,14 +73,70 @@ def _ignore_line(content: str, acc: _Accumulator) -> None:
     """行の種類ごとの読み取りがまだないセクション用。ケースの元も要確認事項も作らない。"""
 
 
-# 見出し名 → 行ハンドラ。入力項目行・制約（3.2）、処理ルール行・例外行（3.3）で差し替える。
+def _parse_constraint(text: str) -> Constraint | None:
+    """制約の記述を識別する。識別できなければ None。"""
+    if REQUIRED_PATTERN.fullmatch(text):
+        return Constraint(ConstraintKind.REQUIRED)
+    if match := MIN_LENGTH_PATTERN.fullmatch(text):
+        return Constraint(ConstraintKind.MIN_LENGTH, length=int(match.group(1)))
+    for pattern in MAX_LENGTH_PATTERNS:
+        if match := pattern.fullmatch(text):
+            return Constraint(ConstraintKind.MAX_LENGTH, length=int(match.group(1)))
+    if match := FORMAT_PATTERN.fullmatch(text):
+        return Constraint(ConstraintKind.FORMAT, format_name=match.group(1).strip())
+    return None
+
+
+def _read_item_line(content: str, acc: _Accumulator) -> None:
+    """入力項目行「項目名：制約、制約」を読み取る（2.1、2.2、2.3、6.1）。
+
+    - コロンがない行: 未定マーカーを含めば MARKED_UNDECIDED、含まなければ UNRECOGNIZED_LINE。
+    - 項目名が未定マーカーを含む行: 項目そのものが未確定のため、行全体を MARKED_UNDECIDED にする。
+    - 項目名が空、または制約の記述が1つもない行（例: 「氏名：」「氏名：、 ,」）: UNRECOGNIZED_LINE。
+    - 制約ごとに: 未定マーカー → MARKED_UNDECIDED、識別できない → UNRECOGNIZED_CONSTRAINT
+      （該当記述は「項目名：制約」）。同じ行の他の制約は有効なまま残す。
+    - 識別できた制約が1つもなくても InputItem にする（2.1: 行ごとに1つの入力項目。3.1 の正常系の元になる）。
+      未定・識別できない制約は要確認事項に回すだけで、制約としては持たない。
+    """
+    parts = ITEM_COLON_PATTERN.split(content, maxsplit=1)
+    if len(parts) < 2:
+        reason = PendingReason.MARKED_UNDECIDED if contains_undecided_marker(content) else PendingReason.UNRECOGNIZED_LINE
+        acc.add_pending(content, reason)
+        return
+    name = parts[0].strip()
+    if contains_undecided_marker(name):
+        acc.add_pending(content, PendingReason.MARKED_UNDECIDED)
+        return
+    texts = [t.strip() for t in CONSTRAINT_SEPARATOR_PATTERN.split(parts[1]) if t.strip()]
+    if not name or not texts:  # 「：必須」や「氏名：」は項目として読み取れない
+        acc.add_pending(content, PendingReason.UNRECOGNIZED_LINE)
+        return
+
+    constraints: list[Constraint] = []
+    for text in texts:
+        pending_text = PENDING_CONSTRAINT_TEXT.format(name=name, constraint=text)
+        if contains_undecided_marker(text):
+            acc.add_pending(pending_text, PendingReason.MARKED_UNDECIDED)
+            continue
+        constraint = _parse_constraint(text)
+        if constraint is None:
+            acc.add_pending(pending_text, PendingReason.UNRECOGNIZED_CONSTRAINT)
+            continue
+        constraints.append(constraint)
+    acc.items.append(InputItem(name=name, constraints=tuple(constraints), source_line=content))
+
+
+# 見出し名 → 行ハンドラ。処理ルール行・例外行（3.3）で差し替える。
 _SECTION_HANDLERS: Mapping[str, SectionLineHandler] = MappingProxyType(
     {
-        "入力項目と制約": _ignore_line,
+        "入力項目と制約": _read_item_line,
         "処理ルール": _ignore_line,
         "例外・エラー": _ignore_line,
     }
 )
+
+# 未定マーカーを行全体ではなく行ハンドラの中で（制約の単位で）判定するセクション。
+_PER_PART_UNDECIDED_SECTIONS: frozenset[str] = frozenset({"入力項目と制約"})
 
 
 def contains_undecided_marker(text: str) -> bool:
@@ -113,6 +188,9 @@ def parse_spec(text: str) -> ParsedSpec:
 def _read_section_line(line: str, section: str, acc: _Accumulator) -> None:
     bullet = BULLET_PATTERN.match(line)
     content = bullet.group(1) if bullet else line
+    if bullet is not None and section in _PER_PART_UNDECIDED_SECTIONS:
+        _SECTION_HANDLERS[section](content, acc)
+        return
     if contains_undecided_marker(content):
         acc.add_pending(content, PendingReason.MARKED_UNDECIDED)
         return
